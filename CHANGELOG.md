@@ -6,8 +6,8 @@ change the API in `include/cmc.h`; this file says when it does.
 ## Unreleased
 
 Runs davros (a libxtc application) under process mode without stubbing
-out the calls it makes (docs/plans/2.5-davros.md).  One of those calls
-is modelled here.
+out the calls it makes (docs/plans/2.5-davros.md).  Two of those calls
+are modelled here.
 
 A `pipe` or `pipe2` makes a checker-owned pipe: two owned fds, the read
 end and the write end, with a byte buffer that lives in the world.  A
@@ -27,6 +27,14 @@ uses 64 KiB within one pipe); past it a blocking write parks and a
 non-blocking one gives EAGAIN, as Linux does when a pipe is full.  A
 vector read or write of a pipe, and a `dup` of a pipe end, are refused
 rather than approximated.
+
+A non-blocking connect now works from a thread of a multi-threaded
+node, not only a single-threaded one.  The thread dials (EINPROGRESS),
+parks, and the search completes the handshake (into a live peer's
+backlog or refused) or runs the thread on as still connecting;
+`getsockopt(SO_ERROR)` and POLLOUT report the outcome as they do for a
+single-threaded dial and as Linux does.  davros's reconnect dials this
+way.
 
 ## 2.4.0 (2026-11-26)
 

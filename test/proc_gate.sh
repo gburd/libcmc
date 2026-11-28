@@ -67,6 +67,10 @@ $CC -O1 -no-pie -w -o "$B/proc/racepipe" "$T/racepipe.c" -lpthread || { echo "pr
 $CC -O1 -no-pie -w -o "$B/proc/stpipe" "$T/stpipe.c" || { echo "proc_gate: stpipe.c does not build"; fail=1; }
 $CC -O1 -no-pie -w -DBUG -o "$B/proc/stpipe-bug" "$T/stpipe.c" || { echo "proc_gate: stpipe.c -DBUG does not build"; fail=1; }
 $CC -O1 -no-pie -w -o "$B/proc/mtpipe" "$T/mtpipe.c" -lpthread || { echo "proc_gate: mtpipe.c does not build"; fail=1; }
+# threaded non-blocking connect (davros eval item 3): a thread of a
+# multi-threaded node dials non-blocking and completes via POLLOUT and
+# getsockopt(SO_ERROR)
+$CC -O1 -no-pie -w -o "$B/proc/mtnbconn" "$T/mtnbconn.c" -lpthread || { echo "proc_gate: mtnbconn.c does not build"; fail=1; }
 for f in fault kernelfd durack threadpos memrace syncpoint sendmsg files syscorner edges; do
 	$CC -O1 -no-pie -w -o "$B/proc/$f" "$T/$f.c" -lpthread || { echo "proc_gate: $f.c does not build"; fail=1; }
 done
@@ -446,6 +450,12 @@ expect "stpipe: a single-threaded pipe holds"             0 "No error has been f
 expect "stpipe: a consumer that stops early is caught"    1 "summed is violated" $(run stpipe stpipe-bug)
 expect "mtpipe: the loop wakeup over a pipe reaches [woken]" 0 "No error has been found" $(run mtpipe mtpipe-tsan)
 expect "mtpipe: without the race runtime it is INCOMPLETE" 2 "without the race runtime" $(run mtpipe mtpipe)
+# threaded non-blocking connect (davros eval item 3): a thread of a
+# multi-threaded node dials non-blocking and reaches connected through
+# POLLOUT and getsockopt(SO_ERROR), as the single-threaded path does and
+# as Linux does.  The reachability is the shortest path BFS finds first.
+printf '[target]\nbinary = %s\nnodes = 2\n[invariants]\nnot_connected = "node[1][0] != 2"\n' "$B/proc/mtnbconn" > "$OUT/mtnbconn-reach.model"
+expect_by 60 "mtnbconn: a threaded non-blocking connect completes" 1 "not_connected is violated" --model-file "$OUT/mtnbconn-reach.model"
 # durack: a worker's state-hook write takes effect when the worker
 # reaches it, like a call on a checker-owned fd, so a crash can come
 # between it and the worker's next call (the value durable, its ack not

@@ -2894,8 +2894,11 @@ has_effect(long nr, const __u64 *a)
  * it done or not.  The call is parked unserved (BK_CONNWAIT) and the
  * search chooses: complete the handshake first (CONNECT) or carry the
  * call out as still connecting (RUN).  A poll or epoll_wait that watches
- * such a socket counts too.  Only a node with one thread dials this way
- * (serve() refuses the rest). */
+ * such a socket counts too.  A single-threaded node parks this way
+ * (BK_CONNWAIT); in a node with more than one thread the same calls are
+ * visible operations the checker holds (BK_DONE, or BK_POLL for a poll),
+ * and the handshake completing (complete_connect) wakes them, so this
+ * returns 0 there and lets the ordinary MT path park the call. */
 static int
 connwait(const Node *cnd, long nr, const __u64 *a)
 {
@@ -3697,8 +3700,6 @@ serve(Node *nd, Thread *th)
 				oc->closed[0] = 1; conn_maybe_free(old);
 				cfd_del(nd, cs);
 			}
-			if (nb && node_multi(nd))
-				die(3, "node %d: a non-blocking connect in a node with more than one thread is not modelled", nd->id);
 			if (nb)
 			{
 				/* Linux answers EINPROGRESS whether or not anything

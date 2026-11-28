@@ -358,9 +358,15 @@ a read, a write or
 .Fn connect
 reports
 .Er ECONNREFUSED .
-A blocking call on such a socket, and a non-blocking
+A blocking call on a socket whose non-blocking connect has not
+completed is refused.
+A non-blocking
 .Fn connect
-in a node with more than one thread, are refused.
+works from a thread of a multi-threaded node as from a single-threaded
+one: the thread parks, and the search completes the handshake or runs
+the thread on as still connecting, with
+.Fn getsockopt Dv SO_ERROR
+and POLLOUT reporting the outcome as Linux does.
 .Fn setsockopt
 records
 .Dv SO_KEEPALIVE ,

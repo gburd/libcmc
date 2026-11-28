@@ -1,0 +1,6 @@
+[target]
+binary = ./mtnbconn
+nodes = 2
+[invariants]
+ok = "node[1][0] != 4"
+connected = "eventually node[1][0] == 2"
