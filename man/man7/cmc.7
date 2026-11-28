@@ -521,6 +521,31 @@ Each atomic operation is also a choice point.
 Outside cmc the runtime does nothing, so the same binary runs as an
 ordinary program.
 .Pp
+A cooperative-coroutine library (libxtc, for one) switches a fiber's
+stack on one OS thread and tells the runtime through the TSan fiber
+calls
+.Fn __tsan_get_current_fiber ,
+.Fn __tsan_create_fiber ,
+.Fn __tsan_destroy_fiber
+and
+.Fn __tsan_switch_to_fiber ,
+which this archive defines (a build that uses them does not link
+without it).
+A fiber owns a vector clock; the fiber current on an OS thread uses
+that thread's clock while it runs, so two fibers of one thread share
+its index and are never flagged against each other, which is right,
+since they never run at once.
+A switch saves the leaving fiber's clock and loads the entering
+fiber's, and by default synchronises: the entering fiber acquires the
+leaving fiber's clock, so a value handed across the switch, then passed
+to a REAL other thread through a lock, is ordered.
+The
+.Dv __tsan_switch_to_fiber_no_sync
+flag adds no such edge, so the same handoff to a real thread is a data
+race, as an unsynchronised cross-thread handoff is.
+The pool holds 64 fibers per node; a program past that is refused, not
+truncated.
+.Pp
 The rule: a search in which a node ran more than one thread without the
 race runtime cannot pass.
 It ends INCOMPLETE, and an unmet

@@ -288,3 +288,51 @@ full.
   `getsockopt`, `accept`'s address, `clock_gettime`) are not recorded.
   Their buffers are rarely shared between threads, but an access to
   them is still unseen.
+
+## Fibers (2.5)
+
+A cooperative-coroutine library switches a fiber's stack on one OS
+thread: at any moment one fiber is current, the rest are suspended, and
+they never run at once.  libxtc does this, and tells the detector about
+each switch through the four TSan fiber calls
+(`src/evt/coro_fctx.c`).  A build linked with `libcmc-race.a` has to
+define them, or it does not link.  2.5 adds them:
+`__tsan_get_current_fiber`, `__tsan_create_fiber`,
+`__tsan_destroy_fiber` and `__tsan_switch_to_fiber`, with LLVM's
+semantics.
+
+The model keeps a vector clock per fiber.  The fiber current on an OS
+thread uses that thread's clock while it runs, so its accesses carry
+the OS thread's index: two fibers of one OS thread share that index,
+and `access_byte` never reports two accesses of one index against each
+other.  That is right, since the two never run at once.  A switch saves
+the leaving fiber's clock and loads the entering fiber's.  By default
+it synchronises: the entering fiber acquires the leaving fiber's clock,
+so a value one fiber wrote before the switch happens before the other
+reads it, and an edge that later leaves this OS thread (a release the
+entering fiber makes, taken by a real thread) carries it.  With
+`__tsan_switch_to_fiber_no_sync` the switch adds no edge: the entering
+fiber keeps only its own clock.
+
+The point of the clocks, since a fiber-against-fiber access is never
+reported, is a race between a fiber and a REAL other OS thread.  Each
+fiber keeps its own epoch in the OS thread's index; a switch ticks it,
+as a release does, so the leaving fiber's saved epoch runs ahead of
+what the entering fiber kept.  A value fiber A writes before switching
+to fiber B is then unordered with B until a synchronising switch lifts
+B's clock to include it.  So a value A writes, hands to B across a
+synchronising switch, and B passes to a real thread through a mutex is
+ordered all the way (no race); across a `no_sync` switch the value
+reaches the real thread with no edge, and the real thread's read of it
+is reported, as an unsynchronised cross-thread handoff is.  A fiber
+racing a real thread with no edge at all is reported either way.
+
+The pool is a fixed array of 64 fibers, mapped like the other tables so
+every replay lays memory out the same way; a program past the cap is
+refused (`RACE_FULL`), not truncated.  The gate is `test/proc/fiber.c`
+(modes `sync`, `handoff`, `nosync`, `race`): on 2.4.0 it does not link
+(the four symbols are undefined), and with the runtime it reports the
+two racing modes and passes the two race-free ones.  A lock contended
+between OS threads routed through fibers is modelled; a race internal
+to a coroutine library's own assembly stack switch, which the
+instrumentation does not see, is not.

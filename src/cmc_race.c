@@ -1812,3 +1812,161 @@ thrd_join(thrd_t th, int *ret)
 		join_clock(t, (pthread_t) th);
 	return r;
 }
+
+/* ---- fibers --------------------------------------------------------- */
+
+/*
+ * The TSan fiber API, for a cooperative-coroutine library (libxtc, and
+ * LLVM's own tests) that switches a fiber's stack on one OS thread.
+ * Such fibers never run concurrently: at any moment one is current on
+ * its OS thread, the rest are suspended.  The API lets the detector
+ * follow the logical thread of control across a switch, so it does not
+ * take a reused stack or a resumed fiber for a second thread (which
+ * would hide or invent an edge), and still reports a true race between
+ * a fiber and a REAL other OS thread.
+ *
+ * Model.  A fiber owns a vector clock.  The fiber that is current on an
+ * OS thread uses that thread's clock (tvc[self]) while it runs, so its
+ * accesses are stamped with the OS thread's index: two fibers of one
+ * OS thread share that index and are never flagged against each other,
+ * which is right, since they never run at once.  A switch saves the
+ * leaving fiber's clock and loads the entering fiber's.  By default the
+ * switch synchronises: the entering fiber acquires the leaving fiber's
+ * clock, so a value one fiber wrote before the switch happens before
+ * the other reads it, and an edge that later leaves this OS thread (a
+ * release the entering fiber makes, taken by a real thread) carries it.
+ * With __tsan_switch_to_fiber_no_sync the switch adds no edge: the
+ * entering fiber keeps only its own clock, so the same value, handed to
+ * a real thread through a release the entering fiber makes, is reported
+ * as a race, as a real cross-thread handoff with no synchronisation
+ * would be.
+ *
+ * Each fiber keeps its own epoch in the OS thread's index: a switch
+ * ticks it (as a release does), so the leaving fiber's saved epoch is
+ * ahead of what the entering fiber kept, and a write by the leaving
+ * fiber is unordered with the entering fiber until a synchronising
+ * switch lifts the entering fiber's clock to include it.
+ *
+ * The pool is a fixed array (no heap, so every replay maps the same
+ * memory): a program past the cap is refused (RACE_FULL), not
+ * truncated.  The pool does not reclaim a destroyed fiber's slot, so a
+ * node that creates more than the cap over its life is refused rather
+ * than reusing a slot whose clock a stale handle might still name;
+ * __tsan_destroy_fiber is therefore a no-op.  The current fiber is
+ * per OS thread (a thread-local), so a second OS thread that used
+ * fibers would make its own default fiber from the same pool, which the
+ * one-loop-thread model does not reach.
+ */
+
+#define __tsan_switch_to_fiber_no_sync 1u
+
+#define MAXFIBER 64				/* fibers per node, pool cap */
+
+typedef struct
+{
+	Clock		vc;
+} Fiber;
+
+static Fiber fiber_pool[MAXFIBER];
+static atomic_int nfibers;		/* pool high-water mark, for allocation */
+static _Thread_local Fiber *cur_fiber;
+
+/* Claim a pool slot, or NULL past the cap (refuse, do not truncate). */
+static Fiber *
+fiber_alloc(void)
+{
+	int			i = atomic_fetch_add(&nfibers, 1);
+
+	if (i >= MAXFIBER)
+	{
+		marker(RACE_FULL, 4, 0, 0);
+		active = 0;
+		return NULL;
+	}
+	return &fiber_pool[i];
+}
+
+/* The fiber current on this OS thread, making the default fiber on
+ * first use: it holds the thread's clock as it stands now. */
+static Fiber *
+current_fiber(void)
+{
+	int			t = me();
+
+	if (t < 0)
+		return NULL;
+	if (cur_fiber == NULL)
+	{
+		Fiber	   *f = fiber_alloc();
+
+		if (f == NULL)
+			return NULL;
+		copy_bytes(f->vc, tvc[t], sizeof(Clock));
+		cur_fiber = f;
+	}
+	return cur_fiber;
+}
+
+void	   *__tsan_get_current_fiber(void);
+void	   *__tsan_create_fiber(unsigned flags);
+void		__tsan_destroy_fiber(void *fiber);
+void		__tsan_switch_to_fiber(void *fiber, unsigned flags);
+
+void *
+__tsan_get_current_fiber(void)
+{
+	return current_fiber();
+}
+
+/*
+ * A new fiber starts with an empty clock, knowing nothing of any other
+ * thread (LLVM gives it a fresh thread-state).  It takes a distinct,
+ * non-zero epoch in the OS thread's index, so a write it makes before
+ * any synchronising switch is stamped and ordered correctly against a
+ * real thread, and the tick keeps it apart from the creator's current
+ * epoch.
+ */
+void *
+__tsan_create_fiber(unsigned flags)
+{
+	int			t = me();
+	Fiber	   *f;
+
+	(void) flags;
+	if (t < 0 || (f = fiber_alloc()) == NULL)
+		return NULL;
+	set_bytes(f->vc, 0, sizeof(Clock));
+	tvc[t][t]++;
+	f->vc[t] = tvc[t][t];
+	return f;
+}
+
+void
+__tsan_destroy_fiber(void *fiber)
+{
+	(void) fiber;
+}
+
+/*
+ * Save the current fiber's clock, make the target current, and load its
+ * clock.  The switch ticks the OS thread's epoch (a release point), so
+ * the leaving fiber's saved epoch is ahead of the target's.  Unless
+ * no_sync is set, the target acquires the leaving fiber's clock: the
+ * happens-before edge of the switch.
+ */
+void
+__tsan_switch_to_fiber(void *fiber, unsigned flags)
+{
+	int			t = me();
+	Fiber	   *from = current_fiber();
+	Fiber	   *to = fiber;
+
+	if (t < 0 || from == NULL || to == NULL)
+		return;
+	tvc[t][t]++;
+	copy_bytes(from->vc, tvc[t], sizeof(Clock));
+	if (!(flags & __tsan_switch_to_fiber_no_sync))
+		vc_join(to->vc, tvc[t]);
+	copy_bytes(tvc[t], to->vc, sizeof(Clock));
+	cur_fiber = to;
+}

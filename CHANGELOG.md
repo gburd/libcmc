@@ -43,6 +43,18 @@ shipped binary runs under the checker (docs/plans/2.5-davros.md).
   cmc(7) LIMITS now say the default is 64 bytes with `[target]
   max_write` up to 4096.
 
+
+The race runtime (`libcmc-race.a`) defines the ThreadSanitizer fiber
+API, so a program that switches coroutine fibers on one OS thread (a
+libxtc build, for one) links and is checked.  A fiber owns a vector
+clock; a switch carries happens-before by default, and not with
+`__tsan_switch_to_fiber_no_sync`.  Two fibers of one OS thread never
+run at once and so never race each other, but a value one fiber hands a
+real second thread through a lock is ordered only when the switch that
+carried it synchronised: a value handed across a `no_sync` switch and
+out to a real thread is a data race, as an unsynchronised cross-thread
+handoff is.  The fiber pool holds 64 fibers per node; a program past
+that is refused, not truncated.
 ## 2.4.0 (2026-11-26)
 
 Answers pg_chain's asks for the library engine (`CmcCore`), the engine

@@ -83,6 +83,9 @@ reset(void)
 	set_bytes(syncs, 0, SYNCS * sizeof(Sync));
 	set_bytes(tvc, 0, sizeof tvc);
 	set_bytes(tid_of, 0, sizeof tid_of);
+	set_bytes(fiber_pool, 0, sizeof fiber_pool);
+	atomic_store(&nfibers, 0);
+	cur_fiber = NULL;
 	atomic_store(&nthreads, 1);
 	tvc[0][0] = 1;
 	self = 0;
@@ -664,6 +667,120 @@ create_join(void)
 	thrd_join(ct, NULL);
 	__tsan_read4(&x);
 	check(nreport == 0, "C11 thrd_create and thrd_join order a child's write");
+}
+
+/* ---- fibers ---------------------------------------------------------- */
+
+/* the real second OS thread: lock the mutex the loop thread's fiber
+ * released, then read x, so the only edge to it is the mutex */
+static void *
+fiber_reader(void *arg)
+{
+	(void) arg;
+	pthread_mutex_lock(&mu);
+	__tsan_read4(&x);
+	pthread_mutex_unlock(&mu);
+	return NULL;
+}
+
+/* Run the switch chain on main (as a coroutine loop thread does), hand x
+ * to a real thread through the mutex, and report whether the write that
+ * A made before the switch to B reaches the real thread's read.  With a
+ * synchronising switch it does (no race); with no_sync it does not, so
+ * the handoff is a data race. */
+static void
+fiber_handoff(unsigned sw, int want_race, const char *what)
+{
+	pthread_t	t;
+	void	   *fa,
+			   *fb;
+
+	reset();
+	pthread_mutex_lock(&mu);
+	pthread_create(&t, NULL, fiber_reader, NULL);
+	fa = __tsan_create_fiber(0);
+	fb = __tsan_create_fiber(0);
+	__tsan_switch_to_fiber(fa, 0);
+	__tsan_write4(&x);
+	__tsan_switch_to_fiber(fb, sw);
+	pthread_mutex_unlock(&mu);
+	pthread_join(t, NULL);
+	__tsan_destroy_fiber(fa);
+	__tsan_destroy_fiber(fb);
+	check(nreport == (want_race ? 1 : 0), what);
+}
+
+static void
+fibers(void)
+{
+	void	   *fa,
+			   *fb,
+			   *d1,
+			   *d2;
+
+	/* get_current_fiber makes the default fiber on first use, and the
+	 * second call returns the same handle */
+	reset();
+	d1 = __tsan_get_current_fiber();
+	d2 = __tsan_get_current_fiber();
+	check(d1 != NULL && d1 == d2, "get_current_fiber returns the default fiber");
+
+	/* two fibers of one OS thread share its index, so a value one writes
+	 * and the other reads after a switch is never a race, whatever the
+	 * switch synchronised */
+	reset();
+	(void) __tsan_get_current_fiber();
+	fa = __tsan_create_fiber(0);
+	fb = __tsan_create_fiber(0);
+	check(fa != NULL && fb != NULL && fa != fb, "create_fiber gives distinct fibers");
+	__tsan_switch_to_fiber(fa, 0);
+	check(__tsan_get_current_fiber() == fa, "switch_to_fiber makes the target current");
+	__tsan_write4(&x);
+	__tsan_switch_to_fiber(fb, 0);
+	__tsan_read4(&x);
+	check(nreport == 0, "two fibers of one thread never race each other");
+	__tsan_destroy_fiber(fa);
+	__tsan_destroy_fiber(fb);
+
+	/* a no_sync fiber-to-fiber handoff read is still no race (same index) */
+	reset();
+	(void) __tsan_get_current_fiber();
+	fa = __tsan_create_fiber(0);
+	fb = __tsan_create_fiber(0);
+	__tsan_switch_to_fiber(fa, 0);
+	__tsan_write4(&x);
+	__tsan_switch_to_fiber(fb, 1);
+	__tsan_read4(&x);
+	check(nreport == 0, "a no_sync switch between fibers of one thread is no race");
+	__tsan_destroy_fiber(fa);
+	__tsan_destroy_fiber(fb);
+
+	/* the edge to a REAL thread: carried by a synchronising switch, not
+	 * by a no_sync one */
+	fiber_handoff(0, 0, "a synchronising switch carries the edge to a real thread");
+	fiber_handoff(1, 1, "a no_sync switch leaves a real handoff a data race");
+
+	/* destroy accepts NULL, and the entry points are off when the runtime
+	 * is (me() < 0): they return NULL or do nothing, reporting nothing */
+	reset();
+	__tsan_destroy_fiber(NULL);
+	active = 0;
+	check(__tsan_get_current_fiber() == NULL, "get_current_fiber is NULL when the runtime is off");
+	check(__tsan_create_fiber(0) == NULL, "create_fiber is NULL when the runtime is off");
+	__tsan_switch_to_fiber(d1, 0);
+	active = 1;
+	check(nreport == 0, "the fiber calls do nothing with the runtime off");
+
+	/* a program past the fiber pool cap is refused, not truncated, and a
+	 * default fiber that finds the pool full is refused too */
+	reset();
+	for (int i = 0; i < MAXFIBER + 1 && nfull == 0; i++)
+		(void) __tsan_create_fiber(0);
+	check(nfull == 1 && last_full == 4, "a fiber past the cap is refused");
+	active = 1;
+	check(__tsan_get_current_fiber() == NULL, "a default fiber that finds the pool full is refused");
+	active = 1;
+	reset();
 }
 
 /* ---- the instrumentation's entry points ------------------------------ */
@@ -1320,6 +1437,7 @@ main(void)
 	io_calls();
 	rw_held_limit();
 	create_join();
+	fibers();
 	entry_points();
 	atomics();
 	unseen_thread();
