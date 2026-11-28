@@ -98,6 +98,7 @@ tsan memcopy-tsan "$T/memcopy.c"
 tsan memcopy-chk-tsan "$T/memcopy.c" -DCHK
 tsan syncedge-tsan "$T/syncedge.c"
 tsan syncedge-chk-tsan "$T/syncedge.c" -DCHK
+tsan fiber-tsan "$T/fiber.c"
 $CC -O1 -no-pie -w -o "$B/proc/raft" "$HERE/examples/raft/raft.c" || { echo "proc_gate: raft.c does not build"; fail=1; }
 $CC -O1 -no-pie -w -DBUG -o "$B/proc/raft-bug" "$HERE/examples/raft/raft.c" || { echo "proc_gate: raft.c -DBUG does not build"; fail=1; }
 $CC -O1 -no-pie -w -o "$B/proc/raftlog" "$HERE/examples/raft/raftlog.c" || { echo "proc_gate: raftlog.c does not build"; fail=1; }
@@ -699,6 +700,20 @@ expect "syncedge: a semaphore of count two admits two"          1 "data race on 
 expect "syncedge: a trylock is INCOMPLETE"                      2 "admits more than one thread" --model-file "$OUT/se-trymutex-tsan.model"
 expect "syncedge: a sem_trywait is INCOMPLETE"                  2 "admits more than one thread" --model-file "$OUT/se-trysem-tsan.model"
 expect "syncedge: a tryrdlock is INCOMPLETE"                    2 "admits more than one thread" --model-file "$OUT/se-tryrw-tsan.model"
+# fiber: the TSan fiber API, as a coroutine library (libxtc) drives it.
+# Two fibers run on one OS thread and never concurrently, so a value
+# one hands the other is never a race (sync); a value one fiber hands a
+# REAL second thread through a mutex is ordered only when the switch
+# that carried it synchronised (handoff holds, nosync races), and a
+# fiber racing a real thread with no edge at all is reported (race).
+for m in sync handoff nosync race; do
+	printf '[target]\nbinary = %s\nnodes = 1\nargs = %s\n[fields]\nphase = 0\nvalue = 1\n[invariants]\nok = "node[0].phase < 2 or node[0].value == 1"\ndone = "eventually node[0].phase == 2"\n' \
+		"$B/proc/fiber-tsan" "$m" > "$OUT/fb-$m-tsan.model"
+done
+expect "fiber: a buffer handed across a synchronising switch is no race" 0 "No error has been found" --model-file "$OUT/fb-sync-tsan.model"
+expect "fiber: a synchronising switch carries the edge to a real thread" 0 "No error has been found" --model-file "$OUT/fb-handoff-tsan.model"
+expect "fiber: a no_sync switch leaves a real handoff a data race"       1 "data race on node 0" --model-file "$OUT/fb-nosync-tsan.model"
+expect "fiber: a fiber racing a real thread is a data race"             1 "data race on node 0" --model-file "$OUT/fb-race-tsan.model"
 # two nodes running the racy program: the first report wins
 sed 's/^nodes = 1$/nodes = 2/' "$OUT/mr-unlocked-tsan.model" > "$OUT/mr-unlocked2-tsan.model"
 expect "memrace: two racing nodes, one report"                1 "data race on node" --model-file "$OUT/mr-unlocked2-tsan.model"
