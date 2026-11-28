@@ -255,6 +255,80 @@ fs_read(Fs *fs, int fd, unsigned char *buf, long n, long off)
 	return k;
 }
 
+/* One struct linux_dirent64 header's fixed part: d_ino(8), d_off(8),
+ * d_reclen(2), d_type(1), then the NUL-terminated name.  d_reclen is
+ * rounded up to an 8-byte boundary, as Linux does. */
+#define DIRENT_HDR 19
+#define DT_DIR_ 4
+#define DT_REG_ 8
+
+/* Lay one dirent64 into out: inode ino, the cookie off (opaque, a
+ * running index), type (DT_DIR_ or DT_REG_) and name.  Returns its
+ * reclen; cap is the bytes left in out, and 0 means it did not fit. */
+static int
+dirent_put(unsigned char *out, int cap, uint64_t ino, uint64_t off, int type, const char *name)
+{
+	size_t nl = strlen(name) + 1;
+	int reclen = (int) ((DIRENT_HDR + nl + 7) & ~(size_t) 7);
+
+	if (reclen > cap) return 0;
+	memset(out, 0, (size_t) reclen);
+	memcpy(out, &ino, 8);
+	memcpy(out + 8, &off, 8);
+	out[16] = (unsigned char) (reclen & 0xff);
+	out[17] = (unsigned char) ((reclen >> 8) & 0xff);
+	out[18] = (unsigned char) type;
+	memcpy(out + DIRENT_HDR, name, nl);
+	return reclen;
+}
+
+/* getdents64 on a directory fd: return its entries as Linux's
+ * struct linux_dirent64 records, '.' and '..' first and then the
+ * directory's entries sorted by name, so the bytes are canonical.  The
+ * fd offset counts entries already returned (0 = '.', 1 = '..', 2+ the
+ * sorted entries), so a second call continues where the first stopped
+ * and returns 0 at the end.  A buffer too small for the next record is
+ * EINVAL, as Linux answers.  Returns the bytes written. */
+long
+fs_getdents(Fs *fs, int fd, unsigned char *buf, long cap)
+{
+	int s = fd_slot(fs, fd);
+
+	if (s < 0) return -EBADF;
+	FsFd *f = &fs->fd[s];
+	FsIno *d = &fs->ino[f->ino];
+	if (!d->isdir) return -ENOTDIR;
+	/* the entries sorted by name, with their inodes; '.' and '..' are
+	 * virtual (indices 0 and 1) and are not in ent[] */
+	int order[FS_MAXENT];
+	for (int j = 0; j < d->nent; j++) order[j] = j;
+	for (int a = 0; a < d->nent; a++)
+		for (int b = a + 1; b < d->nent; b++)
+			if (strcmp(d->ent[order[a]].name, d->ent[order[b]].name) > 0)
+			{ int t = order[a]; order[a] = order[b]; order[b] = t; }
+	long total = 0;
+	for (;;)
+	{
+		long idx = f->off;
+		uint64_t ino; int type; const char *name;
+		if (idx == 0) { ino = (uint64_t) (f->ino + 1); type = DT_DIR_; name = "."; }
+		else if (idx == 1) { ino = 1; type = DT_DIR_; name = ".."; }
+		else if (idx - 2 < d->nent)
+		{
+			int e = order[idx - 2];
+			ino = (uint64_t) (d->ent[e].ino + 1);
+			type = fs->ino[d->ent[e].ino].isdir ? DT_DIR_ : DT_REG_;
+			name = d->ent[e].name;
+		}
+		else break;
+		int r = dirent_put(buf + total, (int) (cap - total), ino, (uint64_t) (idx + 1), type, name);
+		if (r == 0) return total > 0 ? total : -EINVAL;
+		total += r;
+		f->off = idx + 1;
+	}
+	return total;
+}
+
 /* Save what a change to the inode of fd slot s may alter. */
 static void
 undo_save(const Fs *fs, int s, FsUndo *u)

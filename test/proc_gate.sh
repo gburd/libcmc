@@ -822,6 +822,45 @@ else
 	expect_by 60 "keepalive: cmc records and ignores the TCP timers" 0 "No error has been found" --model-file "$KA/ka.model"
 fi
 
+# directory listing in [files] (davros eval ask 6): opendir, getdents64
+# and readdir on a modelled directory.  The gate lists a directory of
+# two files natively first (its layout fields d_reclen, d_type and name
+# length per entry, sorted by name) and requires cmc to reach the same
+# bytes under [files]; a readdir mode checks opendir/readdir see the
+# files too.  davros's disk KV harness lists its store this way.
+$CC -O1 -no-pie -w -o "$B/proc/lsdir" "$T/lsdir.c" || { echo "proc_gate: lsdir.c does not build"; fail=1; }
+LS=$OUT/lsdir
+mkdir -p "$LS" "$LS/base"
+find "$LS/base" -mindepth 1 -delete 2>/dev/null
+(cd "$LS" && timeout 30 "$B/proc/lsdir" 0 layout "$LS/base" 3>"$LS/layout.state" > /dev/null 2>&1)
+# shellcheck disable=SC2046
+set -- $(od -An -tu1 "$LS/layout.state" | tr -s ' \n' ' ')
+# the record is [1][0] then [13][n, (reclen,type,namelen) x n]; the layout
+# fields of '.', '..', 'a' and 'bb' are 24,4,1 24,4,2 24,8,1 24,8,2
+exp="4 24 4 1 24 4 2 24 8 1 24 8 2"
+if [ $# -lt 15 ]; then echo "FAIL lsdir layout: the native run left no record"; fail=1
+else
+	shift 3; got="$*"
+	if [ "$got" = "$exp" ]; then echo "ok   lsdir layout: Linux's getdents64 records match the model's"
+	else echo "FAIL lsdir layout: Linux gave '$got', the fixture expects '$exp'"; fail=1; fi
+	inv1="" inv2="" k=0
+	for c in $got; do
+		if [ $k -lt 7 ]; then inv1="$inv1 and node[0][$k] == $c"; else inv2="$inv2 and node[0][$k] == $c"; fi
+		k=$((k + 1))
+	done
+	# two invariants, each under the 256-char expression limit; a
+	# directory never read leaves node[0][0] 0, so both guard on it
+	printf '[target]\nbinary = %s\nnodes = 1\nargs = layout\n[files]\ndir = /data\n[invariants]\nlinuxa = "node[0][0] < 1 or (1 == 1%s)"\nlinuxb = "node[0][0] < 1 or (1 == 1%s)"\nreached = "eventually node[0][0] == 4"\n' \
+		"$B/proc/lsdir" "$inv1" "$inv2" > "$LS/layout.model"
+	expect_by 60 "lsdir: getdents64 matches a native Linux listing" 0 "No error has been found" --model-file "$LS/layout.model"
+fi
+printf '[target]\nbinary = %s\nnodes = 1\nargs = readdir\n[files]\ndir = /data\n[invariants]\ncnt = "eventually node[0][1] == 2"\ntotal = "eventually node[0][2] == 4"\n' \
+	"$B/proc/lsdir" > "$LS/readdir.model"
+expect_by 60 "lsdir: opendir/readdir see the files created in the run" 0 "No error has been found" --model-file "$LS/readdir.model"
+printf '[target]\nbinary = %s\nnodes = 1\nargs = edge\n[files]\ndir = /data\n[invariants]\neinval = "eventually node[0][1] == 1"\nfull = "eventually node[0][2] == 1"\neof = "eventually node[0][3] == 1"\n' \
+	"$B/proc/lsdir" > "$LS/edge.model"
+expect_by 60 "lsdir: getdents64 EINVAL on a tiny buffer, 0 at the end" 0 "No error has been found" --model-file "$LS/edge.model"
+
 echo "-- the model file and the invariant language"
 # Every malformed model file is refused before a node starts, with the
 # line at fault; every invariant the language defines evaluates as its

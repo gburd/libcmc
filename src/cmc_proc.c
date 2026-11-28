@@ -2000,7 +2000,7 @@ mfs_flags(uint64_t fl)
 {
 	int acc = (int) (fl & O_ACCMODE), f = 0;
 	uint64_t known = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_DIRECTORY | O_CLOEXEC |
-		O_NOCTTY | O_LARGEFILE | O_NOFOLLOW | O_NOATIME;
+		O_NOCTTY | O_LARGEFILE | O_NOFOLLOW | O_NOATIME | O_NONBLOCK;
 
 	if (fl & ~known) return -1;
 	if (acc == 3) return -1;
@@ -2241,6 +2241,24 @@ mfs_io(Node *nd, long nr, const __u64 *a, long off)
 	return r;
 }
 
+/* getdents64(fd, buf, count): build the directory's entries as Linux's
+ * struct linux_dirent64 records (fs_getdents()) into a local buffer
+ * capped at the caller's count and at FS_FILEMAX, then copy them into the
+ * caller's buffer.  Returns the bytes written, 0 at the end, or a
+ * negative errno. */
+static long
+mfs_getdents(Node *nd, const __u64 *a, int fd)
+{
+	static unsigned char buf[FS_FILEMAX];
+	long cap = (long) a[2], r;
+
+	if (cap < 0) return -EINVAL;
+	if (cap > FS_FILEMAX) cap = FS_FILEMAX;
+	r = fs_getdents(&nd->fs, fd, buf, cap);
+	if (r > 0 && cr_write(nd->pid, a[1], buf, (size_t) r) != (size_t) r) return -EFAULT;
+	return r;
+}
+
 /* A call on a modelled file's fd.  Returns 1 when fd is one (g_resp
  * holds the answer), else 0. */
 static int
@@ -2274,13 +2292,20 @@ mfs_fd_call(Node *nd, long nr, const __u64 *a)
 			if (r == 0) *fd_flags(nd, fd) = 0;
 			break;
 		case SYS_fcntl:
-			/* FD_CLOEXEC is inert (a node does not exec), as for a socket */
+			/* FD_CLOEXEC is inert (a node does not exec), as for a socket;
+			 * F_GETFL reads the fd's status flags (read-only, and
+			 * O_DIRECTORY on a directory fd, as opendir opens one);
+			 * F_SETFL changes only flags the model does not act on */
 			if ((int) a[1] == F_GETFD) r = (*fd_flags(nd, fd) & FD_CX) ? FD_CLOEXEC : 0;
 			else if ((int) a[1] == F_SETFD) { *fd_flags(nd, fd) = (a[2] & FD_CLOEXEC) ? FD_CX : 0; r = 0; }
+			else if ((int) a[1] == F_GETFL) r = O_RDONLY | O_LARGEFILE | (fs_isdirfd(&nd->fs, fd) ? O_DIRECTORY : 0);
+			else if ((int) a[1] == F_SETFL) r = 0;
 			else die(3, "node %d: fcntl %d on modelled file fd %d is not modelled", nd->id, (int) a[1], fd);
 			break;
 		case SYS_flock:
 			flock_do(nd, (int) a[1], fd); return 1;
+		case SYS_getdents64:
+			r = mfs_getdents(nd, a, fd); break;
 		case SYS_mmap:
 			die(3, "node %d: maps modelled file fd %d into memory, which is not modelled (its writes would bypass the checker)", nd->id, fd);
 			return 1;

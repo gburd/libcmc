@@ -87,6 +87,7 @@ int fs_isdirfd(const Fs *fs, int fd);
 int fs_open(Fs *fs, const char *rel, int flags, int fd);
 int fs_close(Fs *fs, int fd);
 long fs_read(Fs *fs, int fd, unsigned char *buf, long n, long off);
+long fs_getdents(Fs *fs, int fd, unsigned char *buf, long cap);
 long fs_write(Fs *fs, int fd, const unsigned char *buf, long n, long off, FsUndo *u);
 long fs_lseek(Fs *fs, int fd, long off, int whence);
 int fs_ftruncate(Fs *fs, int fd, long len, FsUndo *u);
