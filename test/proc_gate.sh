@@ -861,6 +861,30 @@ printf '[target]\nbinary = %s\nnodes = 1\nargs = edge\n[files]\ndir = /data\n[in
 	"$B/proc/lsdir" > "$LS/edge.model"
 expect_by 60 "lsdir: getdents64 EINVAL on a tiny buffer, 0 at the end" 0 "No error has been found" --model-file "$LS/edge.model"
 
+# per-node argv (davros eval ask 7): [target] args.N gives node N its own
+# args, and pass_id = off leaves the node id out of argv[1].  argv.c
+# records the first byte of each argument after argv[0].
+$CC -O1 -no-pie -w -o "$B/proc/argv" "$T/argv.c" || { echo "proc_gate: argv.c does not build"; fail=1; }
+AV=$OUT/argv
+mkdir -p "$AV"
+# default: argv = binary, "0" (id), foo, bar -> first bytes 48, 102, 98
+printf '[target]\nbinary = %s\nnodes = 1\nargs = foo bar\n[invariants]\nx = "eventually node[0][0] == 48 and node[0][1] == 102 and node[0][2] == 98"\n' \
+	"$B/proc/argv" > "$AV/default.model"
+expect_by 60 "argv: the node id is argv[1] and args follow" 0 "No error has been found" --model-file "$AV/default.model"
+# pass_id = off: the id is gone, so argv[1] is the first arg (102)
+printf '[target]\nbinary = %s\nnodes = 1\npass_id = off\nargs = foo bar\n[invariants]\nx = "eventually node[0][0] == 102 and node[0][1] == 98"\nnoid = "node[0][0] != 48"\n' \
+	"$B/proc/argv" > "$AV/noid.model"
+expect_by 60 "argv: pass_id = off leaves the node id out" 0 "No error has been found" --model-file "$AV/noid.model"
+# args.N: node 0 gets alpha (97), node 1 beta (98), after each id
+printf '[target]\nbinary = %s\nnodes = 2\nargs.0 = alpha\nargs.1 = beta\n[invariants]\nn0 = "eventually node[0][1] == 97"\nn1 = "eventually node[1][1] == 98"\n' \
+	"$B/proc/argv" > "$AV/pernode.model"
+expect_by 60 "argv: args.N gives each node its own args" 0 "No error has been found" --model-file "$AV/pernode.model"
+# the new keys are refused when malformed, never ignored
+printf '[target]\nbinary = %s\nnodes = 1\npass_id = yes\n[invariants]\nx = "1 == 1"\n' "$B/proc/argv" > "$AV/badpass.model"
+expect_by 60 "argv: pass_id other than on/off is refused" 3 "expected on or off" --model-file "$AV/badpass.model"
+printf '[target]\nbinary = %s\nnodes = 1\nargs.2 = x\n[invariants]\nx = "1 == 1"\n' "$B/proc/argv" > "$AV/badidx.model"
+expect_by 60 "argv: args.N past the node count is refused" 3 "but there are only 1 nodes" --model-file "$AV/badidx.model"
+
 echo "-- the model file and the invariant language"
 # Every malformed model file is refused before a node starts, with the
 # line at fault; every invariant the language defines evaluates as its

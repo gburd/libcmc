@@ -156,6 +156,9 @@ static struct
 	int			drift;			/* per thousand: how far two node clocks may diverge per fired deadline */
 	int			max_write;		/* largest single write a node may make (<= MSGLEN) */
 	char		args[512];		/* extra argv after the node id, space-separated (e.g. flags) */
+	char		argsn[MAXNODES][512];	/* [target] args.N: per-node args, overriding args for node N */
+	int			has_argsn[MAXNODES];	/* args.N was given for node N */
+	int			pass_id;		/* [target] pass_id: the node id is argv[1] (default on) */
 	long		depth;			/* -1 = unbounded */
 	Inv			inv[MAXINV];
 	int			ninv;
@@ -202,6 +205,7 @@ load_model(const char *path)
 	if (!f) { fprintf(stderr, "cmc: cannot open model file %s: %s\n", path, strerror(errno)); return -1; }
 	memset(&M, 0, sizeof M);
 	M.nodes = 1; M.client_write = -1; M.depth = -1; M.max_write = MSGLEN_DEFAULT; M.fsbytes = FS_BYTES_DEFAULT;
+	M.pass_id = 1;
 	while (fgets(line, sizeof line, f))
 	{
 		ln++;
@@ -243,6 +247,21 @@ load_model(const char *path)
 		{ if (int_value(path, ln, k, v, 1, MSGLEN, &x)) goto bad; M.max_write = (int) x; }
 		else if (!strcmp(sect, "target") && !strcmp(k, "args"))
 		{ snprintf(M.args, sizeof M.args, "%s", v); }
+		else if (!strcmp(sect, "target") && !strncmp(k, "args.", 5))
+		{
+			/* args.N gives node N its own argv, overriding args; N is an
+			 * index from 0, checked against the node count below */
+			char *e; long id = strtol(k + 5, &e, 10);
+			if (*e || id < 0 || id >= MAXNODES)
+			{ fprintf(stderr, "cmc: %s:%d: %s: expected args.N for a node from 0 to %d\n", path, ln, k, MAXNODES - 1); goto bad; }
+			snprintf(M.argsn[id], sizeof M.argsn[id], "%s", v); M.has_argsn[id] = 1;
+		}
+		else if (!strcmp(sect, "target") && !strcmp(k, "pass_id"))
+		{
+			if (!strcmp(v, "on")) M.pass_id = 1;
+			else if (!strcmp(v, "off")) M.pass_id = 0;
+			else { fprintf(stderr, "cmc: %s:%d: pass_id = %s: expected on or off\n", path, ln, v); goto bad; }
+		}
 		else if (!strcmp(sect, "target") && !strcmp(k, "state"))
 		{
 			if (strcmp(v, "canon"))
@@ -317,6 +336,8 @@ load_model(const char *path)
 	}
 	fclose(f);
 	if (!seen_nodes) { fprintf(stderr, "cmc: %s: [target] nodes is required\n", path); return -1; }
+	for (int i = M.nodes; i < MAXNODES; i++)
+		if (M.has_argsn[i]) { fprintf(stderr, "cmc: %s: args.%d names node %d, but there are only %d nodes\n", path, i, i, M.nodes); return -1; }
 	if (!M.fsdir[0] && (M.eio || M.enospc))
 	{ fprintf(stderr, "cmc: %s: [files] eio and enospc need a dir\n", path); return -1; }
 	if (M.ninv == 0) { fprintf(stderr, "cmc: %s: no invariant to check ([invariants] is empty)\n", path); return -1; }
@@ -1404,11 +1425,15 @@ launch(Node *nd)
 			_exit(2);
 		}
 		char idbuf[8]; snprintf(idbuf, sizeof idbuf, "%d", nd->id);
-		/* argv = binary, id, then the space-separated [target] args (so a
-		 * target that takes flags needs no wrapper) */
+		/* argv = binary, the node id (unless [target] pass_id = off), then
+		 * the space-separated args (so a target that takes flags needs no
+		 * wrapper); args.N, if given, is this node's own args, else the
+		 * shared [target] args applies to every node */
 		char *av[64]; int ac = 0;
-		av[ac++] = (char *) nd->binary; av[ac++] = idbuf;
-		char argbuf[512]; snprintf(argbuf, sizeof argbuf, "%s", M.args);
+		av[ac++] = (char *) nd->binary;
+		if (M.pass_id) av[ac++] = idbuf;
+		const char *args = M.has_argsn[nd->id] ? M.argsn[nd->id] : M.args;
+		char argbuf[512]; snprintf(argbuf, sizeof argbuf, "%s", args);
 		for (char *p = strtok(argbuf, " \t"); p && ac < 63; p = strtok(NULL, " \t")) av[ac++] = p;
 		av[ac] = NULL;
 #ifdef CMC_COVERAGE
