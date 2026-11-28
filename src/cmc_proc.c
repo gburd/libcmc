@@ -120,6 +120,13 @@ static int seccomp(unsigned op, unsigned flags, void *a) { return (int) syscall(
 #define MAXCONN 16				/* connections per node */
 #define MAXPOLL 16				/* pollfd entries read in one poll() / epoll interest list */
 #define MAXEFD 8				/* eventfds per node */
+#define MAXPIPE 4				/* pipe pairs per node */
+/* a modelled pipe's byte capacity.  Linux uses 64 KiB within one pipe;
+ * the model uses a small bound so two threads racing on a full buffer
+ * are few distinct states.  Past it a blocking write parks until a read
+ * drains room, and a non-blocking write gives EAGAIN, as Linux does when
+ * its pipe is full (cmc(7)). */
+#define PIPECAP 16
 #define MAXEPOLL 4				/* epoll instances per node */
 #define LULL_MS 10000			/* a running node silent this long is an error */
 #define LULL_SLICE_MS 20		/* how often a silent node is checked for a signal stop */
@@ -669,6 +676,21 @@ typedef struct {
 	int fd[MAXEPITEM]; short events[MAXEPITEM]; uint64_t data[MAXEPITEM];
 } Epoll;
 
+/* A checker-owned pipe: a unidirectional byte buffer with a read end
+ * (rfd) and a write end (wfd), both owned fds (>= 500).  len bytes sit in
+ * buf, oldest first.  Each end carries its own O_NONBLOCK and FD_CLOEXEC,
+ * and a closed flag.  The buffer, its length and the closed flags are
+ * world state: two threads racing a read against a write reach distinct
+ * states where the bytes differ. */
+typedef struct {
+	int rfd, wfd;
+	int len;
+	unsigned char buf[PIPECAP];
+	int rnb, wnb;				/* O_NONBLOCK on each end */
+	int rcx, wcx;				/* FD_CLOEXEC on each end */
+	int rclosed, wclosed;
+} Pipe;
+
 /* A per-thread deferred slot.  A node is one process with up to MAXTHREAD
  * threads; each thread has its own blocking point, keyed by its kernel
  * tid (the seccomp notification's .pid field).  A thread is blocked when
@@ -740,6 +762,14 @@ typedef struct {
 	int listener_fd;			/* the fd passed to listen(), or -1; the server's accept fd */
 	int pend[MAXCONN]; int npend;	/* connections waiting at this node's listener, oldest first */
 	int efd[MAXEFD]; uint64_t efdval[MAXEFD]; int efdnb[MAXEFD]; int nefd;
+	/* checker-owned pipes: a byte buffer in the world with a read end and
+	 * a write end.  A write appends (up to PIPECAP), a read drains from the
+	 * front; closing the write end makes the read end return EOF once
+	 * drained, and closing the read end makes a write get EPIPE.  The two
+	 * ends are owned fds (>= 500), so a thread of a multi-threaded node may
+	 * use them (every call on them is a visible operation the search
+	 * orders), unlike a kernel pipe. */
+	Pipe pp[MAXPIPE]; int npp;
 	Epoll ep[MAXEPOLL]; int nep;	/* epoll instances: a persistent interest list per epfd */
 	Thread th[MAXTHREAD]; int nth;	/* per-thread deferred slots, keyed by tid */
 	int next_fd;
@@ -792,8 +822,11 @@ static int g_unchecked_node, g_weak_seen, g_try_seen;
  * sleep_call()).  BK_SYNWAIT is a blocking connect, not yet carried
  * out, across a cut link (see SYN_TIMEOUT).  BK_NBREAD is a non-blocking
  * read and BK_PEERWAIT a write, not yet carried out, whose answer
- * another node may change first (see peer_wait). */
-enum { BK_RECV = 1, BK_ACCEPT = 2, BK_POLL = 4, BK_FUTEX = 5, BK_DONE = 6, BK_NEWBORN = 7, BK_CLONED = 8, BK_CONNWAIT = 9, BK_SHORTW = 10, BK_SLEEP = 11, BK_SYNWAIT = 12, BK_NBREAD = 13, BK_PEERWAIT = 14 };
+ * another node may change first (see peer_wait).  BK_PIPE is a blocking
+ * pipe read or write, not yet carried out, that cannot proceed until
+ * another thread of the node writes, reads or closes the pipe (see
+ * pipe_wake()). */
+enum { BK_RECV = 1, BK_ACCEPT = 2, BK_POLL = 4, BK_FUTEX = 5, BK_DONE = 6, BK_NEWBORN = 7, BK_CLONED = 8, BK_CONNWAIT = 9, BK_SHORTW = 10, BK_SLEEP = 11, BK_SYNWAIT = 12, BK_NBREAD = 13, BK_PEERWAIT = 14, BK_PIPE = 15 };
 /* Linux's blocking connect gives up after tcp_syn_retries (6 by
  * default) retransmissions of its SYN, from a 1 s timeout doubling each
  * time: 1 + 2 + ... + 64 = 127 s, then ETIMEDOUT. */
@@ -971,6 +1004,7 @@ fd_flags(Node *nd, int fd)
 
 static int cfd_slot(Node *nd, int fd);
 static int efd_slot(Node *nd, int fd);
+static Pipe *pipe_for(Node *nd, int fd, int *end);
 
 static unsigned
 writable(Node *nd, int fd)
@@ -978,6 +1012,13 @@ writable(Node *nd, int fd)
 	if (fd < 500 || fd >= nd->next_fd) return 0;
 	if (cfd_slot(nd, fd) >= 0 || efd_slot(nd, fd) >= 0) return POLLOUT;
 	if (fd == nd->listener_fd) return 0;
+	{
+		int end;
+		Pipe *p = pipe_for(nd, fd, &end);
+		/* the write end is writable while it has room and the read end is
+		 * open; the read end is never writable */
+		if (p) return (end == 1 && !p->rclosed && p->len < PIPECAP) ? POLLOUT : 0;
+	}
 	return (*fd_flags(nd, fd) & FD_PLAIN) ? POLLOUT | POLLHUP : 0;
 }
 
@@ -986,7 +1027,7 @@ writable(Node *nd, int fd)
  * answers by its kind: a connection, the listener, an eventfd, an epoll
  * instance, a socket not yet dialled or listening, or nothing open.
  * fd is 500 or above. */
-enum { K_NONE, K_CONN, K_LISTEN, K_EFD, K_EPOLL, K_PLAIN };
+enum { K_NONE, K_CONN, K_LISTEN, K_EFD, K_EPOLL, K_PLAIN, K_PIPE };
 static int ep_slot(Node *nd, int fd);
 
 static int
@@ -997,6 +1038,7 @@ fd_kind(Node *nd, int fd)
 	if (fd == nd->listener_fd) return K_LISTEN;
 	if (efd_slot(nd, fd) >= 0) return K_EFD;
 	if (ep_slot(nd, fd) >= 0) return K_EPOLL;
+	if (pipe_for(nd, fd, NULL)) return K_PIPE;
 	if (fd - 500 < MAXOWNED && (nd->fdflag[fd - 500] & FD_PLAIN)) return K_PLAIN;
 	return K_NONE;
 }
@@ -1058,6 +1100,26 @@ local_ready(Node *nd, int fd, short events)
 	}
 	unsigned out_ev = writable(nd, fd);
 	short in_ev = (events & POLLIN) && head_pinned(nd, fd) ? POLLIN : 0;
+	{
+		/* a pipe end: the read end is readable with bytes queued and gets
+		 * POLLHUP once the write end is closed (Linux reports POLLIN with it
+		 * so a reader drains the last bytes); the write end is writable with
+		 * room (writable()) and gets POLLERR once the read end is closed. */
+		int pe; Pipe *p = pipe_for(nd, fd, &pe);
+		if (p && pe == 0)
+		{
+			short r = 0;
+			if ((events & POLLIN) && (p->len > 0 || p->wclosed)) r |= POLLIN;
+			if (p->wclosed) r |= POLLHUP;
+			return r;
+		}
+		if (p && pe == 1)
+		{
+			short r = (short) ((events & POLLOUT) ? out_ev : 0);
+			if (p->rclosed) r |= POLLERR;
+			return r;
+		}
+	}
 	if ((events & POLLOUT) && out_ev) return (short) (out_ev | in_ev);
 	if (in_ev) return in_ev;
 	if (es >= 0 && nd->efdval[es] > 0 && (events & POLLIN)) return POLLIN;
@@ -1077,7 +1139,7 @@ wrong_kind(Node *nd, long nr, int fd)
 {
 	int k = fd_kind(nd, fd);
 
-	if (k == K_EFD || k == K_EPOLL || (k == K_NONE && fs_isfd(&nd->fs, fd))) return ENOTSOCK;
+	if (k == K_EFD || k == K_EPOLL || k == K_PIPE || (k == K_NONE && fs_isfd(&nd->fs, fd))) return ENOTSOCK;
 	if (k == K_NONE) return EBADF;
 	switch (nr)
 	{
@@ -1243,6 +1305,7 @@ install_filter(void)
 		OWN(SYS_clock_gettime), OWN(SYS_gettimeofday), OWN(SYS_getrandom),
 		OWN(SYS_close),
 		OWN(SYS_poll), OWN(SYS_ppoll), OWN(SYS_fcntl), OWN(SYS_eventfd2),
+		OWN(SYS_pipe2), OWN(SYS_pipe),
 		OWN(SYS_epoll_create1), OWN(SYS_epoll_create), OWN(SYS_epoll_ctl),
 		OWN(SYS_epoll_wait), OWN(SYS_epoll_pwait),
 		OWN(SYS_nanosleep), OWN(SYS_clock_nanosleep), OWN(SYS_select), OWN(SYS_pselect6),
@@ -1486,7 +1549,7 @@ launch(Node *nd)
 	{ int fl = fcntl(nd->listener, F_GETFL); fcntl(nd->listener, F_SETFL, fl | O_NONBLOCK); }
 	nd->pid = pid; nd->alive = 1; nd->next_fd = 500; nd->nc = 0;
 	nd->npend = 0; nd->crashed = 0; nd->canon_len = 0; nd->durable_len = 0; nd->durable_read_off = 0; nd->preload_ok = 0; nd->timer_fd = -1;
-	nd->ls_nonblock = 0; nd->ls_cloexec = 0; nd->listener_fd = -1; nd->nefd = 0; nd->nep = 0; nd->step_effect = 0;
+	nd->ls_nonblock = 0; nd->ls_cloexec = 0; nd->listener_fd = -1; nd->nefd = 0; nd->nep = 0; nd->npp = 0; nd->step_effect = 0;
 	memset(nd->fdflag, 0, sizeof nd->fdflag); memset(nd->sockopt, 0, sizeof nd->sockopt); memset(nd->dupof, 0, sizeof nd->dupof); nd->execd = 0;
 	nd->nth = 0; memset(nd->th, 0, sizeof nd->th); nd->threaded = 0; nd->race_ok = 0;
 	return 0;
@@ -1676,6 +1739,20 @@ efd_slot(Node *nd, int fd)
 	for (int i = 0; i < nd->nefd; i++)
 		if (nd->efd[i] == fd) return i;
 	return -1;
+}
+
+/* The pipe whose read or write end is fd, with *end set to 0 for the
+ * read end or 1 for the write end; NULL if fd is no pipe end.  A closed
+ * end's fd is reused, so a slot matches only an end still open. */
+static Pipe *
+pipe_for(Node *nd, int fd, int *end)
+{
+	for (int i = 0; i < nd->npp; i++)
+	{
+		if (nd->pp[i].rfd == fd && !nd->pp[i].rclosed) { if (end) *end = 0; return &nd->pp[i]; }
+		if (nd->pp[i].wfd == fd && !nd->pp[i].wclosed) { if (end) *end = 1; return &nd->pp[i]; }
+	}
+	return NULL;
 }
 
 /* the connection-fd slot index, or -1 (cfd_peer returns the peer, not a
@@ -1930,6 +2007,12 @@ mfs_path(const Node *nd, const char *path, char *rel)
  * the node after, or fail (see mfs_hold()); try_pending_for() holds its
  * answer then. */
 static int g_fs_hold;
+
+/* Set when a thread's call changed a pipe (a write added bytes, a read
+ * freed room, a close ended an end), so drive_node() re-runs any thread
+ * parked on that pipe (BK_PIPE) between notifications, where g_req and
+ * g_resp are free (pipe_wake() rebuilds them). */
+static int g_pipe_dirty;
 
 /* Answer g_resp with r, a modelled call's result: a count, or a negative
  * errno.  A model limit or an operation the model does not have ends the
@@ -2421,6 +2504,7 @@ sigpipe_kills(Node *nd, Thread *th)
 }
 
 static int futex_wake(Node *nd, uint64_t uaddr, int n);
+static void pipe_wake(Node *nd);
 
 /* Is call nr a visible operation: one whose effect another thread of the
  * node can see other than through memory?  Those are the futex calls,
@@ -2446,6 +2530,7 @@ visible(long nr, const __u64 *a)
 	switch (nr)
 	{
 		case SYS_futex: case SYS_socket: case SYS_eventfd2:
+		case SYS_pipe2: case SYS_pipe:
 		case SYS_epoll_create1: case SYS_epoll_create: case SYS_epoll_ctl:
 		case SYS_epoll_wait: case SYS_epoll_pwait: case SYS_poll: case SYS_ppoll:
 		case SYS_accept: case SYS_accept4:
@@ -2879,6 +2964,46 @@ run_now(Node *nd, Thread *th)
 	th->now = 0;
 }
 
+/* Wake threads parked in BK_PIPE whose blocked pipe read or write can now
+ * proceed, after another thread wrote, read or closed a pipe.  Called by
+ * drive_node() between notifications (g_req and g_resp are free).  Each
+ * runnable thread is re-run (run_now), which carries its call out now (in
+ * a node with more than one thread the answer is held, BK_DONE, so the
+ * search still orders it).  A re-run can itself free room or add bytes
+ * and so wake another parked thread (g_pipe_dirty), so the sweep repeats
+ * until no pipe changed.  A thread still unable to proceed re-parks. */
+static void
+pipe_wake(Node *nd)
+{
+	g_pipe_dirty = 0;
+	for (int pass = 0; pass < MAXTHREAD + 1; pass++)
+	{
+		int ran = 0;
+		for (int i = 0; i < nd->nth; i++)
+		{
+			Thread *th = &nd->th[i];
+			if (!th->inuse || th->block_kind != BK_PIPE) continue;
+			int end; Pipe *p = pipe_for(nd, (int) th->args[0], &end);
+			/* can the parked call make progress now?  A read (end 0) can once
+			 * bytes arrived or the write end closed; a write (end 1) once the
+			 * buffer has room or the read end closed.  A pipe gone (both ends
+			 * reused, pipe_for NULL) also unblocks the call so it returns an
+			 * error rather than hangs. */
+			int go = !p;
+			if (p && end == 0) go = p->len > 0 || p->wclosed;
+			if (p && end == 1) go = p->len < PIPECAP || p->rclosed;
+			if (!go) continue;
+			Thread *old = cap_begin(th);
+			run_now(nd, th);
+			g_cap = old;
+			ran = 1;
+		}
+		if (!ran || !g_pipe_dirty) break;
+		g_pipe_dirty = 0;
+	}
+	g_pipe_dirty = 0;
+}
+
 /* Would write call nr of node nd, on a non-blocking connection a peer
  * reads, be a point where its send buffer may be full?  While the
  * short_writes budget lasts, such a write is parked unserved and the
@@ -3160,7 +3285,7 @@ static void
 sock_name(Node *nd, long nr, const __u64 *a)
 {
 	int fd = (int) a[0], k = fd_kind(nd, fd);
-	if (k == K_NONE || k == K_EFD || k == K_EPOLL) { g_resp->error = k == K_NONE ? -EBADF : -ENOTSOCK; return; }
+	if (k == K_NONE || k == K_EFD || k == K_EPOLL || k == K_PIPE) { g_resp->error = k == K_NONE ? -EBADF : -ENOTSOCK; return; }
 	int cs = cfd_slot(nd, fd);
 	const Conn *cn = cs >= 0 && nd->cconn[cs] >= 0 ? &conns[nd->cconn[cs]] : NULL;
 	int port = 0;
@@ -3246,7 +3371,7 @@ static void
 sock_shutdown(Node *nd, int fd, int how)
 {
 	int k = fd_kind(nd, fd);
-	if (k == K_NONE || k == K_EFD || k == K_EPOLL) { g_resp->error = k == K_NONE ? -EBADF : -ENOTSOCK; return; }
+	if (k == K_NONE || k == K_EFD || k == K_EPOLL || k == K_PIPE) { g_resp->error = k == K_NONE ? -EBADF : -ENOTSOCK; return; }
 	if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) { g_resp->error = -EINVAL; return; }
 	if (k == K_LISTEN) die(3, "node %d: shutdown of a listening socket is not modelled", nd->id);
 	int cs = cfd_slot(nd, fd);
@@ -3495,6 +3620,14 @@ serve(Node *nd, Thread *th)
 			 * table and the fingerprint hold only live ones */
 			int fd = (int) a[0];
 			if (fd < 500) { g_resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE; break; }
+			{
+				/* closing a pipe end: the read end closed makes a write get
+				 * EPIPE, the write end closed makes the read end return EOF
+				 * once drained.  Either wakes a thread parked on the pipe
+				 * (pipe_wake()).  Both ends closed leaves the slot inert. */
+				int pe; Pipe *pp = pipe_for(nd, fd, &pe);
+				if (pp) { if (pe) pp->wclosed = 1; else pp->rclosed = 1; g_pipe_dirty = 1; g_resp->val = 0; break; }
+			}
 			int cs = cfd_slot(nd, fd);
 			if (fd - 500 < MAXOWNED && nd->dupof[fd - 500])
 			{
@@ -3699,6 +3832,38 @@ serve(Node *nd, Thread *th)
 				if (!nosig && sigpipe_kills(nd, th)) return 1;
 				g_resp->error = -EPIPE; break;
 			}
+			int pw; Pipe *pwp = pipe_for(nd, fd, &pw);
+			if (pwp)
+			{
+				/* a write to a pipe.  Writing to the read end is EBADF
+				 * (read-only); a vector write is refused rather than
+				 * approximated.  If the read end is closed the write gets
+				 * EPIPE and the SIGPIPE its disposition decides unless
+				 * MSG_NOSIGNAL.  A full buffer blocks (park BK_PIPE) or gives
+				 * EAGAIN if non-blocking; otherwise the bytes append and the
+				 * read end becomes poll-ready. */
+				if (pw == 0) { g_resp->error = -EBADF; break; }
+				if (vec) die(3, "node %d: a vector write to a pipe is not modelled", nd->id);
+				int len = (int) a[2];
+				if (len < 0 || len > M.max_write) die(1, "node %d writes %d bytes in one call; the limit is %d (raise [target] max_write, up to %d)", nd->id, len, M.max_write, MSGLEN);
+				if (pwp->rclosed)
+				{
+					if (!nosig && sigpipe_kills(nd, th)) return 1;
+					g_resp->error = -EPIPE; break;
+				}
+				if (len == 0) { g_resp->val = 0; break; }
+				if (pwp->len + len > PIPECAP)
+				{
+					if (pwp->wnb) { g_resp->error = -EAGAIN; g_resp->val = 0; break; }
+					if (!node_multi(nd)) die(3, "node %d: a blocking write to a full pipe with one thread would deadlock; not modelled", nd->id);
+					th->block_kind = BK_PIPE; th->block_id = g_req->id; return 1;
+				}
+				unsigned char pb[MSGLEN] = {0};
+				if (cr_read(nd->pid, a[1], pb, (size_t) len) != (size_t) len) { g_resp->error = -EFAULT; break; }
+				memcpy(pwp->buf + pwp->len, pb, (size_t) len); pwp->len += len;
+				g_pipe_dirty = 1;
+				g_resp->val = len; break;
+			}
 			int ews = efd_slot(nd, fd);
 			if (ews >= 0)
 			{
@@ -3845,6 +4010,32 @@ serve(Node *nd, Thread *th)
 				g_resp->val = k; break;
 			}
 			if (fd < 500) { g_resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE; break; } /* loader/lib reads */
+			int pr; Pipe *prp = pipe_for(nd, fd, &pr);
+			if (prp)
+			{
+				/* a read from a pipe.  Reading the write end is EBADF
+				 * (write-only); a vector read is refused.  Bytes available
+				 * return from the front of the buffer.  An empty pipe reads
+				 * EOF (0) once the write end is closed; otherwise it gives
+				 * EAGAIN if non-blocking, or parks (BK_PIPE) until a write or
+				 * the write-end close, in a node with more than one thread. */
+				if (pr == 1) { g_resp->error = -EBADF; break; }
+				if (th->vecread) die(3, "node %d: a vector read of a pipe is not modelled", nd->id);
+				int want = (int) a[2];
+				if (want == 0) { g_resp->val = 0; break; }
+				if (prp->len == 0)
+				{
+					if (prp->wclosed) { g_resp->val = 0; break; }
+					if (prp->rnb) { g_resp->error = -EAGAIN; g_resp->val = 0; break; }
+					if (!node_multi(nd)) die(3, "node %d: a blocking read of an empty pipe whose write end is open would deadlock; not modelled", nd->id);
+					th->block_kind = BK_PIPE; th->block_id = g_req->id; return 1;
+				}
+				int k = want < prp->len ? want : prp->len;
+				if (cr_write(nd->pid, a[1], prp->buf, (size_t) k) != (size_t) k) cr_fail(nd->id, "a pipe read");
+				memmove(prp->buf, prp->buf + k, (size_t) (prp->len - k)); prp->len -= k;
+				g_pipe_dirty = 1;
+				g_resp->val = k; break;
+			}
 			int ers = efd_slot(nd, fd);
 			if (ers >= 0)
 			{
@@ -3942,6 +4133,20 @@ serve(Node *nd, Thread *th)
 			 * complete model, so it is an error, never a silent pass. */
 			int fd = (int) a[0]; int cmd = (int) a[1];
 			if (fd < 500) { g_resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE; break; }
+			{
+				/* a pipe end keeps its own O_NONBLOCK and FD_CLOEXEC; any
+				 * other fcntl on one has no model, so it is an error */
+				int pe; Pipe *pp = pipe_for(nd, fd, &pe);
+				if (pp)
+				{
+					int *nbp = pe ? &pp->wnb : &pp->rnb, *cxp = pe ? &pp->wcx : &pp->rcx;
+					if (cmd == F_GETFL) { g_resp->val = *nbp ? O_NONBLOCK : 0; break; }
+					if (cmd == F_GETFD) { g_resp->val = *cxp ? FD_CLOEXEC : 0; break; }
+					if (cmd == F_SETFL) { *nbp = (a[2] & O_NONBLOCK) != 0; g_resp->val = 0; break; }
+					if (cmd == F_SETFD) { *cxp = (a[2] & FD_CLOEXEC) != 0; g_resp->val = 0; break; }
+					die(1, "node %d: fcntl cmd %d on a pipe fd %d has no model", nd->id, cmd, fd);
+				}
+			}
 			/* each kind of fd keeps its own flags: a connection's in its
 			 * slot, the listener's on the node, an eventfd's O_NONBLOCK with
 			 * its counter, and the rest (FD_CLOEXEC of an eventfd, a plain
@@ -3971,6 +4176,28 @@ serve(Node *nd, Thread *th)
 				if (es >= 0) nd->efdnb[es] = nb;
 				*f = (unsigned char) ((*f & FD_PLAIN) | (nb && es < 0 ? FD_NB : 0) | (cx ? FD_CX : 0));
 			}
+			g_resp->val = 0; break;
+		}
+		case SYS_pipe2: case SYS_pipe:
+		{
+			/* a checker-owned pipe: two owned fds (read end then write end),
+			 * an empty byte buffer between them.  pipe2's flags apply to both
+			 * ends: O_NONBLOCK sets the per-end flag F_SETFL would, O_CLOEXEC
+			 * is inert (a node never execs) but round-trips.  O_DIRECT (packet
+			 * mode) changes read framing, so it is refused rather than
+			 * answered as a byte stream.  pipe (no flags) is pipe2 with 0. */
+			int flags = (nr == SYS_pipe2) ? (int) a[1] : 0;
+			if (flags & ~(O_NONBLOCK | O_CLOEXEC))
+				die(3, "node %d: pipe2 flags %#x are not modelled", nd->id, flags);
+			if (nd->npp >= MAXPIPE) die(1, "node %d opens more than %d pipes", nd->id, MAXPIPE);
+			Pipe *p = &nd->pp[nd->npp++];
+			memset(p, 0, sizeof *p);
+			p->rfd = nd->next_fd++; p->wfd = nd->next_fd++;
+			p->rnb = p->wnb = (flags & O_NONBLOCK) ? 1 : 0;
+			p->rcx = p->wcx = (flags & O_CLOEXEC) ? 1 : 0;
+			/* the caller reads back the two fds into its int[2] */
+			int fds[2] = {p->rfd, p->wfd};
+			if (cr_write(nd->pid, a[0], fds, sizeof fds) != sizeof fds) { g_resp->error = -EFAULT; break; }
 			g_resp->val = 0; break;
 		}
 		case SYS_eventfd2:
@@ -4753,7 +4980,7 @@ drive_node(Node *nd)
 		}
 		for (int i = 0; i < M.nodes; i++)
 			if (idle[i] && &N[i] != nd && node_has_running(&N[i])) return;
-		if (try_pending_for(nd)) continue;
+		if (try_pending_for(nd)) { if (g_pipe_dirty) pipe_wake(nd); continue; }
 		/* wait for the running thread's next call, in slices: a thread
 		 * stopped by a signal or at a sendmsg makes no call and wakes no
 		 * poll, so look for one (reap) between slices.  shortcut: a
@@ -4997,10 +5224,12 @@ static void
 fd_class(const Node *nd, int fd, unsigned char *r)
 {
 	int cs = cfd_slot((Node *) nd, fd), es = efd_slot((Node *) nd, fd);
+	int pe; Pipe *pp = pipe_for((Node *) nd, fd, &pe);
 	if (cs >= 0) { r[0] = 1; r[1] = (unsigned char) cs; }
 	else if (es >= 0) { r[0] = 2; r[1] = (unsigned char) es; }
 	else if (fd >= 0 && fd == nd->listener_fd) { r[0] = 3; r[1] = 0; }
 	else if (fd < 0) { r[0] = 4; r[1] = 0; }
+	else if (pp) { r[0] = 6; r[1] = (unsigned char) (((pp - nd->pp) << 1) | pe); }
 	else { r[0] = 5; r[1] = (unsigned char) fd; }
 }
 
@@ -5044,6 +5273,12 @@ encode_threads(const Node *nd, unsigned char *out, int cap)
 			r[p++] = (unsigned char) (th->block_peer + 4);
 		else if (th->block_kind == BK_FUTEX)
 			for (int b = 0; b < 8; b++) r[p++] = (unsigned char) (th->futex_addr >> (8 * b));
+		else if (th->block_kind == BK_PIPE)
+		{
+			/* the pipe end this read or write is parked on, by its pipe slot,
+			 * so two threads parked on different pipes are distinct states */
+			fd_class(nd, (int) th->args[0], r + p); p += 2;
+		}
 		else if (th->block_kind == BK_POLL)
 		{
 			/* a leading flag marks an epoll_wait park apart from a poll()
@@ -5243,6 +5478,19 @@ world_fp(uint64_t fp[2])
 		 * whether an empty read returns EAGAIN */
 		PUT(nd->nefd);
 		for (int k = 0; k < nd->nefd; k++) { PUT8(nd->efdval[k]); PUT(nd->efdnb[k]); PUT(nd->fdflag[nd->efd[k] - 500]); }
+		/* pipes: the byte buffer and its length decide a read; the closed
+		 * flags decide EOF and EPIPE and poll readiness; each end's
+		 * O_NONBLOCK and FD_CLOEXEC round-trip through fcntl.  Two threads
+		 * racing a read against a write on the same pipe reach distinct
+		 * states where the buffer differs. */
+		PUT(nd->npp);
+		for (int k = 0; k < nd->npp; k++)
+		{
+			const Pipe *p = &nd->pp[k];
+			PUT(p->len);
+			for (int b = 0; b < p->len; b++) PUT(p->buf[b]);
+			PUT(p->rnb | (p->wnb << 1) | (p->rcx << 2) | (p->wcx << 3) | (p->rclosed << 4) | (p->wclosed << 5));
+		}
 		PUT(nd->listener_fd >= 0); PUT(nd->ls_nonblock); PUT(nd->ls_cloexec);
 		/* plain sockets (made, not yet dialled or listening), by their
 		 * flags in fd order: an F_GETFL or F_GETFD on one reads them */
@@ -5684,6 +5932,7 @@ enum_actions(Act *out)
 				continue;
 			}
 			if (th->block_kind == BK_FUTEX) continue;	/* woken by another thread's step */
+			if (th->block_kind == BK_PIPE) continue;	/* woken by another thread's pipe op (pipe_wake) */
 			if (th->block_kind == BK_NBREAD)
 			{
 				/* nothing has arrived yet (RUN: EAGAIN), or something has */
@@ -6111,6 +6360,9 @@ apply(const Act *a)
 			else fire_deadline(a->node, th, a->arg);
 			break;
 	}
+	/* an action that ran a pipe operation (an A_RUN of a held read or
+	 * write) may have unblocked a thread parked on that pipe */
+	if (g_pipe_dirty && a->node >= 0 && a->node < M.nodes) pipe_wake(&N[a->node]);
 	settle();
 }
 

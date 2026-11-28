@@ -147,6 +147,68 @@ badbuf(void)
 	}
 }
 
+/* pipe: the byte buffer, the flags, and the readiness and error edges of
+ * the two ends.  All non-blocking or sequenced, so a single thread never
+ * deadlocks: a non-blocking read of an empty pipe is EAGAIN, a read after
+ * the write end closes is EOF (0), and a write after the read end closes
+ * is EPIPE (with SIGPIPE ignored so the write returns).  Run natively and
+ * under cmc, the codes match. */
+static void
+pipes(void)
+{
+	int			p[2];
+	unsigned char c = 0;
+
+	signal(SIGPIPE, SIG_IGN);
+	code(pipe2(p, O_NONBLOCK | O_CLOEXEC));
+	code(fcntl(p[0], F_GETFL) & O_NONBLOCK ? 0 : -1);
+	code(fcntl(p[0], F_GETFD) & FD_CLOEXEC ? 0 : -1);
+	code(fcntl(p[1], F_GETFL) & O_NONBLOCK ? 0 : -1);
+	/* empty pipe, write end open: a non-blocking read is EAGAIN */
+	code(read(p[0], &c, 1));
+	/* the read end is not writable, the write end not readable */
+	code(write(p[0], "x", 1));	/* EBADF */
+	code(read(p[1], &c, 1));		/* EBADF */
+	/* a byte through: write it, poll POLLIN, read it back */
+	code(write(p[1], "\7", 1) == 1 ? 0 : -1);
+	/* a zero-length write returns 0 and changes nothing */
+	code(write(p[1], "", 0) == 0 ? 0 : -1);
+	/* a write from an address the node does not own: EFAULT */
+	code(write(p[1], BAD, 1));
+	{
+		struct pollfd pf = {p[0], POLLIN, 0};
+		code(poll(&pf, 1, 0) == 1 && (pf.revents & POLLIN) ? 0 : -1);
+	}
+	code(read(p[0], &c, 1) == 1 && c == 7 ? 0 : -1);
+	/* the write end polls writable */
+	{
+		struct pollfd pf = {p[1], POLLOUT, 0};
+		code(poll(&pf, 1, 0) == 1 && (pf.revents & POLLOUT) ? 0 : -1);
+	}
+	/* close the write end: the read end reads EOF and polls POLLHUP */
+	code(close(p[1]));
+	code(read(p[0], &c, 1) == 0 ? 0 : -1);
+	{
+		struct pollfd pf = {p[0], POLLIN, 0};
+		code(poll(&pf, 1, 0) == 1 && (pf.revents & POLLHUP) ? 0 : -1);
+	}
+	code(close(p[0]));
+}
+
+/* pipe EPIPE: a fresh pipe whose read end is closed; a write to the write
+ * end is EPIPE (SIGPIPE ignored) */
+static void
+pipeepipe(void)
+{
+	int			p[2];
+
+	signal(SIGPIPE, SIG_IGN);
+	code(pipe(p));
+	code(close(p[0]));
+	code(write(p[1], "x", 1));	/* EPIPE */
+	code(close(p[1]));
+}
+
 /* eventfd: counter, nonblocking read of zero, a write that is not 8
  * bytes, a read of fewer than 8 */
 static void
@@ -243,27 +305,32 @@ pollmore(void)
 	rec[nrec++] = (unsigned char) q[2].revents;
 }
 
-/* the socket calls on a kernel fd (a pipe) go to the kernel, which
- * answers ENOTSOCK; and a dup of one is the kernel's too */
+/* the socket calls on a kernel fd (not a socket) go to the kernel,
+ * which answers ENOTSOCK; and a dup of one is the kernel's too.  A
+ * checker-owned pipe is modelled now (its socket calls are ENOTSOCK but
+ * its dup is refused), so this uses /dev/null, a kernel fd the checker
+ * passes through, to compare with Linux. */
 static void
 kernelsock(void)
 {
-	int			pf[2], v = 1;
+	int			v = 1;
 	socklen_t	l = sizeof v;
 	struct sockaddr_in sa;
 	socklen_t	sl = sizeof sa;
+	int			f = open("/dev/null", O_RDWR);
 
-	code(pipe(pf));
-	code(shutdown(pf[0], SHUT_RD));
-	code(getsockname(pf[0], (struct sockaddr *) &sa, &sl));
-	code(getpeername(pf[0], (struct sockaddr *) &sa, &sl));
-	code(setsockopt(pf[0], SOL_SOCKET, SO_KEEPALIVE, &v, sizeof v));
-	code(getsockopt(pf[0], SOL_SOCKET, SO_KEEPALIVE, &v, &l));
-	int			d = dup(pf[1]);
+	code(f >= 0 ? 0 : -1);
+	code(shutdown(f, SHUT_RD));
+	code(getsockname(f, (struct sockaddr *) &sa, &sl));
+	code(getpeername(f, (struct sockaddr *) &sa, &sl));
+	code(setsockopt(f, SOL_SOCKET, SO_KEEPALIVE, &v, sizeof v));
+	code(getsockopt(f, SOL_SOCKET, SO_KEEPALIVE, &v, &l));
+	int			d = dup(f);
 
 	code(d >= 0 && d < 500 ? 0 : -1);
 	code(write(d, "k", 1));
 	code(close(d));
+	code(close(f));
 }
 
 /* the clock, gettimeofday and getrandom past its 256-byte answer */
@@ -368,6 +435,8 @@ main(int argc, char **argv)
 		return 0;
 	}
 	if (!strcmp(mode, "badbuf")) badbuf();
+	else if (!strcmp(mode, "pipe")) pipes();
+	else if (!strcmp(mode, "pipeepipe")) pipeepipe();
 	else if (!strcmp(mode, "eventfd")) eventfds();
 	else if (!strcmp(mode, "epoll")) epolls();
 	else if (!strcmp(mode, "poll")) polls();
@@ -393,6 +462,44 @@ main(int argc, char **argv)
 	}
 	else if (!strcmp(mode, "efdflags"))
 		code(eventfd(0, EFD_SEMAPHORE << 1));
+	else if (!strcmp(mode, "pipeflags"))
+	{
+		int			p[2];
+
+		code(pipe2(p, O_DIRECT));	/* a flag the model does not have */
+	}
+	else if (!strcmp(mode, "pipemany"))
+		for (int i = 0; i < 40; i++)
+		{
+			int			p[2];
+
+			code(pipe(p));
+		}
+	else if (!strcmp(mode, "pipedup"))
+	{
+		int			p[2];
+
+		code(pipe(p));
+		code(dup(p[0]));			/* a dup of a pipe end is refused */
+	}
+	else if (!strcmp(mode, "pipevec"))
+	{
+		int			p[2];
+		char		c;
+		struct iovec iov = {&c, 1};
+
+		code(pipe(p));
+		code(readv(p[0], &iov, 1));	/* a vector read of a pipe is refused */
+	}
+	else if (!strcmp(mode, "pipevecw"))
+	{
+		int			p[2];
+		char		c = 'x';
+		struct iovec iov = {&c, 1};
+
+		code(pipe(p));
+		code(writev(p[1], &iov, 1));	/* a vector write of a pipe is refused */
+	}
 	else if (!strcmp(mode, "manyefd"))
 		for (int i = 0; i < 40; i++)
 			code(eventfd(0, 0));
@@ -535,6 +642,37 @@ main(int argc, char **argv)
 		int			e = eventfd(1, 0);
 
 		code(syscall(SYS_read, e, ro, 8));
+	}
+	else if (!strcmp(mode, "robufpipe"))
+	{
+		/* a pipe read into read-only memory: the model cannot write the
+		 * bytes back, so the node is reported dead */
+		long		pg = sysconf(_SC_PAGESIZE);
+		unsigned char *ro = mmap(NULL, (size_t) pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		int			p[2];
+
+		code(pipe(p));
+		code(write(p[1], "z", 1));
+		code(syscall(SYS_read, p[0], ro, 1));
+	}
+	else if (!strcmp(mode, "pipebig"))
+	{
+		/* a pipe write past [target] max_write ends the check */
+		static unsigned char big[200];
+		int			p[2];
+
+		code(pipe(p));
+		code(write(p[1], big, sizeof big));
+	}
+	else if (!strcmp(mode, "pipefull1"))
+	{
+		/* a single thread blocking on a full pipe would deadlock */
+		static unsigned char big[64];
+		int			p[2];
+
+		code(pipe(p));
+		for (int i = 0; i < 4; i++)
+			code(write(p[1], big, sizeof big));
 	}
 	else if (!strcmp(mode, "selfdial"))
 	{

@@ -1,0 +1,5 @@
+[target]
+binary = ./stpipe
+nodes = 1
+[invariants]
+summed = "eventually (node[0][0] == 6 and node[0][1] == 1)"

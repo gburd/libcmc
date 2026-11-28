@@ -1,7 +1,5 @@
-# test/proc/racepipe.c: two threads share two kernel pipes.  The pipes'
-# contents are not in the world, so the node is refused (exit 3) before
-# a call on one runs.
 [target]
+binary = ./racepipe
 nodes = 1
 [invariants]
-mixed = "eventually node[0][0] == 2 and node[0][1] == 2"
+no_a_without_b = "node[0][0] != 2 or node[0][1] != 2"

@@ -61,6 +61,12 @@ for f in racewake raceemit raceborn; do
 	$CC -O1 -no-pie -w -DBUG -o "$B/proc/$f-bug" "$T/$f.c" -lpthread || { echo "proc_gate: $f.c -DBUG does not build"; fail=1; }
 done
 $CC -O1 -no-pie -w -o "$B/proc/racepipe" "$T/racepipe.c" -lpthread || { echo "proc_gate: racepipe.c does not build"; fail=1; }
+# pipe model (davros eval item 1): a single-threaded producer/consumer and
+# the multi-threaded loop-wakeup self-pipe (the pipe twin of racewake).
+# stpipe needs no threads; mtpipe and racepipe need the race runtime.
+$CC -O1 -no-pie -w -o "$B/proc/stpipe" "$T/stpipe.c" || { echo "proc_gate: stpipe.c does not build"; fail=1; }
+$CC -O1 -no-pie -w -DBUG -o "$B/proc/stpipe-bug" "$T/stpipe.c" || { echo "proc_gate: stpipe.c -DBUG does not build"; fail=1; }
+$CC -O1 -no-pie -w -o "$B/proc/mtpipe" "$T/mtpipe.c" -lpthread || { echo "proc_gate: mtpipe.c does not build"; fail=1; }
 for f in fault kernelfd durack threadpos memrace syncpoint sendmsg files syscorner edges; do
 	$CC -O1 -no-pie -w -o "$B/proc/$f" "$T/$f.c" -lpthread || { echo "proc_gate: $f.c does not build"; fail=1; }
 done
@@ -98,6 +104,10 @@ tsan memcopy-tsan "$T/memcopy.c"
 tsan memcopy-chk-tsan "$T/memcopy.c" -DCHK
 tsan syncedge-tsan "$T/syncedge.c"
 tsan syncedge-chk-tsan "$T/syncedge.c" -DCHK
+# the pipe-based loop wakeup, and racepipe's two threads sharing pipes:
+# both need the race runtime (a pipe touched by two threads)
+tsan mtpipe-tsan "$T/mtpipe.c"
+tsan racepipe-tsan "$T/racepipe.c"
 $CC -O1 -no-pie -w -o "$B/proc/raft" "$HERE/examples/raft/raft.c" || { echo "proc_gate: raft.c does not build"; fail=1; }
 $CC -O1 -no-pie -w -DBUG -o "$B/proc/raft-bug" "$HERE/examples/raft/raft.c" || { echo "proc_gate: raft.c -DBUG does not build"; fail=1; }
 $CC -O1 -no-pie -w -o "$B/proc/raftlog" "$HERE/examples/raft/raftlog.c" || { echo "proc_gate: raftlog.c does not build"; fail=1; }
@@ -426,6 +436,16 @@ expect "raceemit: the locked increment holds"             0 "No error has been f
 expect "raceemit: the unlocked increment is a data race"   1 "data race on node 0" $(run raceemit raceemit-bug-tsan)
 expect "raceborn: a new thread can send before its parent" 1 "a_first is violated" $(run raceborn raceborn-bug)
 expect "raceborn: sending before the clone holds"         0 "No error has been found" $(run raceborn raceborn-tsan)
+# pipe model (davros eval item 1).  stpipe: a single-threaded producer
+# and consumer on one pipe, with the byte buffer, EAGAIN on an empty open
+# pipe and EOF once the write end closes.  mtpipe: libxtc's loop wakeup,
+# the pipe twin of racewake; a pipe end used by a thread of a
+# multi-threaded node, which a kernel pipe could not be.  Without the
+# race runtime a multi-threaded pipe node is INCOMPLETE.
+expect "stpipe: a single-threaded pipe holds"             0 "No error has been found" $(run stpipe stpipe)
+expect "stpipe: a consumer that stops early is caught"    1 "summed is violated" $(run stpipe stpipe-bug)
+expect "mtpipe: the loop wakeup over a pipe reaches [woken]" 0 "No error has been found" $(run mtpipe mtpipe-tsan)
+expect "mtpipe: without the race runtime it is INCOMPLETE" 2 "without the race runtime" $(run mtpipe mtpipe)
 # durack: a worker's state-hook write takes effect when the worker
 # reaches it, like a call on a checker-owned fd, so a crash can come
 # between it and the worker's next call (the value durable, its ack not
@@ -578,31 +598,50 @@ if $CC -std=c11 -D_POSIX_C_SOURCE=200809L -O1 -w ${CFLAGS:-} -DCMC_TREE_CAP=200 
 	unset CMC_PRELOAD
 	CMC=$B/cmc
 else echo "proc_gate: cmc with CMC_TREE_CAP=200 does not build"; fail=1; fi
-# racepipe: two threads share two kernel pipes.  Their contents are not
-# in the world, so the node is refused rather than searched.
-expect "racepipe: threads sharing kernel pipes are refused" 3 "uses kernel fd" $(run racepipe racepipe)
+# racepipe: two threads share two checker-owned pipes.  Their contents
+# are world state now (davros eval item 1), so the node is searched
+# rather than refused.  The Linux-observable race, main reading 'a' from
+# the first pipe while missing 'b' from the second (node[0] = 2,2), IS
+# found: the invariant that forbids it is violated.  The race is in the
+# pipe bytes, which the world holds, so breadth-first search finds it
+# with or without the memory race runtime.
+expect "racepipe: a pipe race is searched, not refused" 1 "no_a_without_b is violated" $(run racepipe racepipe-tsan)
+expect "racepipe: the counterexample reads a and misses b" 1 "node\[0\]=2,2" $(run racepipe racepipe-tsan)
 
 # A node the checker cannot follow must end the check, never hang it.
 # A fault signal (abort, a failed assert) parks a ptrace-seized thread in
 # a signal-delivery stop, which makes no call: the checker reports the
 # node killed.  A thread blocked in a kernel call it does not see makes
-# none either: the check ends with the lull error after 10 s.  In a node
-# with more than one thread, a call on a kernel fd (a pipe the threads
-# share) is refused before it runs: the pipe's contents are not in the
-# world, so schedules that leave different bytes in it would merge.  A
-# worker's writes to stdout and stderr are allowed.
+# none either: the check ends with the lull error after 10 s.  A
+# checker-owned pipe, by contrast, is modelled (item 1): a thread of a
+# multi-threaded node may use one, and the two orders in which two
+# workers fill it are searched (their bytes are world state).  A single
+# thread that blocks reading an empty pipe whose write end is open would
+# deadlock, so that is refused.  A worker's writes to stdout and stderr
+# are allowed.
 for m in main worker; do
 	printf '[target]\nbinary = %s\nnodes = 1\nargs = %s\n[invariants]\nany = "node[0][0] <= 1"\n' "$B/proc/fault" "$m" > "$OUT/fault-$m.model"
 done
-for m in alone block order mixed stdio; do
+for m in alone pipealone block order mixed; do
 	printf '[target]\nbinary = %s\nnodes = 1\nargs = %s\n[invariants]\nany = "node[0][0] <= 1"\n' "$B/proc/kernelfd" "$m" > "$OUT/kfd-$m.model"
+	printf '[target]\nbinary = %s\nnodes = 1\nargs = %s\n[invariants]\nany = "node[0][0] <= 1"\n' "$B/proc/kernelfd-tsan" "$m" > "$OUT/kfd-$m-tsan.model"
+done
+# mixed records 2*(read pipe) + (read eventfd), 0 to 3, so its invariant
+# is looser than the others'
+printf '[target]\nbinary = %s\nnodes = 1\nargs = mixed\n[invariants]\nany = "node[0][0] <= 3"\n' "$B/proc/kernelfd-tsan" > "$OUT/kfd-mixed-tsan.model"
+# order reaches the two first-read letters, 'a' (97) and 'b' (98)
+for L in 97 98; do
+	printf '[target]\nbinary = %s\nnodes = 1\nargs = order\n[invariants]\nnot%s = "node[0][0] != %s"\n' "$B/proc/kernelfd-tsan" "$L" "$L" > "$OUT/kfd-order-$L.model"
 done
 expect_by 60 "fault: an abort() is reported, not waited on"     1 "killed by signal 6" --model-file "$OUT/fault-main.model"
 expect_by 60 "fault: an abort() in a worker thread is reported" 1 "killed by signal 6" --model-file "$OUT/fault-worker.model"
 expect_by 60 "kernelfd: a read blocked in the kernel ends the check" 1 "made no checked syscall" --model-file "$OUT/kfd-alone.model"
-expect_by 60 "kernelfd: a worker's blocking pipe read is refused" 3 "uses kernel fd" --model-file "$OUT/kfd-block.model"
-expect_by 60 "kernelfd: two workers writing one pipe are refused" 3 "uses kernel fd" --model-file "$OUT/kfd-order.model"
-expect_by 60 "kernelfd: a pipe beside an eventfd is refused"     3 "uses kernel fd" --model-file "$OUT/kfd-mixed.model"
+expect_by 60 "kernelfd: a blocking read of an open empty pipe would deadlock" 3 "would deadlock" --model-file "$OUT/kfd-pipealone.model"
+expect_by 90 "kernelfd: a worker's blocking pipe read is modelled" 0 "No error has been found" --model-file "$OUT/kfd-block-tsan.model"
+expect_by 60 "kernelfd: the plain pipe build is INCOMPLETE" 2 "without the race runtime" --model-file "$OUT/kfd-block.model"
+expect_by 90 "kernelfd: two workers filling one pipe, order a is searched" 1 "not97 is violated" --model-file "$OUT/kfd-order-97.model"
+expect_by 90 "kernelfd: two workers filling one pipe, order b is searched" 1 "not98 is violated" --model-file "$OUT/kfd-order-98.model"
+expect_by 90 "kernelfd: a pipe beside an eventfd is modelled"     0 "No error has been found" --model-file "$OUT/kfd-mixed-tsan.model"
 printf '[target]\nbinary = %s\nnodes = 1\nargs = stdio\n[invariants]\nany = "node[0][0] <= 1"\n' "$B/proc/kernelfd-tsan" > "$OUT/kfd-stdio-tsan.model"
 expect_by 60 "kernelfd: a worker may print to stdout and stderr" 0 "No error has been found" --model-file "$OUT/kfd-stdio-tsan.model"
 
@@ -906,7 +945,7 @@ echo "-- the corners of the calls the checker answers itself"
 # each mode below that covers one of these failed.
 SC=$OUT/syscorner
 mkdir -p "$SC"
-for m in badbuf eventfd epoll poll clock futex nbepoll wrongfd notconn pollclosed robuf selfdial fileops \
+for m in badbuf pipe pipeepipe eventfd epoll poll clock futex nbepoll wrongfd notconn pollclosed robuf selfdial fileops \
 	sleeperr pollmore kernelsock; do
 	(cd "$SC" && timeout 30 "$B/proc/syscorner" 0 "$m" 3>"$SC/$m.state" > /dev/null 2>&1)
 	# shellcheck disable=SC2046
@@ -933,6 +972,9 @@ scm() {	# scm MODE EXIT NEEDLE
 	expect_by 60 "syscorner $1: $3" "$2" "$3" --model-file "$SC/r-$1.model"
 }
 scm robufefd 3 "an eventfd read at an address it does not own"
+scm robufpipe 3 "a pipe read at an address it does not own"
+scm pipebig 1 "writes 200 bytes in one call"
+scm pipefull1 3 "a blocking write to a full pipe"
 printf '[target]\nbinary = %s\nnodes = 2\nargs = durread\n[invariants]\nfresh = "node[0][0] < 1 or (node[0][1] == 1 and node[0][2] == 1 and node[0][3] == 1)"\nreached = "eventually node[0][0] == 1"\n' "$B/proc/syscorner" > "$SC/durread.model"
 expect_by 60 "syscorner durread: a fresh durable record reads EOF, fsyncs, cannot seek" 0 "No error has been found" --model-file "$SC/durread.model"
 scm ipv6 3 "is not modelled (only AF_INET, SOCK_STREAM)"
@@ -945,6 +987,11 @@ scm efdwrite4 1 "writes 4 bytes to an eventfd"
 scm efdread4 1 "reads 4 bytes from an eventfd"
 scm efdflags 3 "eventfd flags 0x2 are not modelled"
 scm manyefd 1 "opens more than 8 eventfds"
+scm pipeflags 3 "pipe2 flags"
+scm pipemany 1 "opens more than 4 pipes"
+scm pipedup 3 "dup of owned fd"
+scm pipevec 3 "a vector read of a pipe is not modelled"
+scm pipevecw 3 "a vector write to a pipe is not modelled"
 scm manyepoll 1 "opens more than 4 epoll instances"
 scm epollmax 1 "maxevents is 0"
 scm epollnotep 1 "epoll_ctl on fd 500, which is no epoll instance"
@@ -1264,7 +1311,10 @@ edm floodhook 1 "more state records between two quiescent points than the checke
 edm manyconn 1 "more than 16 connections wait at node 1"
 edm epollitems 1 "epoll instance watches more than 16 fds"
 edm negpoll 1 "polls -1 fds"
-for m in dup2 dup3 splice sendfile; do edm "$m" 3 "on checker-owned fd 500 is not modelled"; done
+for m in dup2 dup3 sendfile; do edm "$m" 3 "on checker-owned fd 500 is not modelled"; done
+# splice names its pipe source first, a checker-owned pipe fd (501 after
+# the socket 500), and is refused as unmodelled
+edm splice 3 "on checker-owned fd 501 is not modelled"
 for m in recvfrom sendto close fcntl readv writev pread pwrite dup ioctl; do
 	edm "worker-$m" 3 "a thread of a multi-threaded node uses kernel fd"
 done

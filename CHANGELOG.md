@@ -5,6 +5,29 @@ change the API in `include/cmc.h`; this file says when it does.
 
 ## Unreleased
 
+Runs davros (a libxtc application) under process mode without stubbing
+out the calls it makes (docs/plans/2.5-davros.md).  One of those calls
+is modelled here.
+
+A `pipe` or `pipe2` makes a checker-owned pipe: two owned fds, the read
+end and the write end, with a byte buffer that lives in the world.  A
+thread of a multi-threaded node may use one (an eventfd already could;
+a kernel pipe could not, since its bytes are not world state).  The
+model answers `read`, `write`, `close`, `poll`, `ppoll`, epoll
+readiness and `fcntl` (F_GETFL/F_SETFL for O_NONBLOCK, F_GETFD/F_SETFD
+for FD_CLOEXEC): a non-blocking read of an empty pipe returns EAGAIN, a
+read after the write end closes returns EOF, a write to a pipe whose
+read end is closed returns EPIPE and raises SIGPIPE, and a full buffer
+blocks a blocking write or gives EAGAIN to a non-blocking one.  Two
+threads racing a read against a write on one pipe reach distinct states
+where the bytes differ, so the orders are searched.  libxtc's loop
+wakeup and signal self-pipe are pipes; without this no libxtc program
+(davros among them) runs.  The modelled capacity is 16 bytes (Linux
+uses 64 KiB within one pipe); past it a blocking write parks and a
+non-blocking one gives EAGAIN, as Linux does when a pipe is full.  A
+vector read or write of a pipe, and a `dup` of a pipe end, are refused
+rather than approximated.
+
 ## 2.4.0 (2026-11-26)
 
 Answers pg_chain's asks for the library engine (`CmcCore`), the engine

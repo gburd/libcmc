@@ -1,0 +1,5 @@
+[target]
+binary = ./mtpipe
+nodes = 1
+[invariants]
+woken = "eventually node[0][0] == 1"
