@@ -268,10 +268,15 @@ families,
 and
 .Fn fallocate
 on any file,
-.Fn flock ,
 and
 .Fn io_uring_setup ,
 whose operations would bypass the checker.
+.Fn flock
+is the exception among locking and metadata calls: a node is a lone
+process, so a lock it takes on a file it reads changes nothing another
+node sees, and the call succeeds and is ignored
+.Pq a valid operation; an unknown one is Dv EINVAL .
+A lock contended between two nodes is not modelled.
 .Pp
 A model file's
 .Li [files]
@@ -302,6 +307,24 @@ an
 .Fn fsync
 may fail too, which forgets the unsynced changes, as Linux does after
 a writeback error.
+.Pp
+A directory under the section is listed as it is on Linux:
+.Fn opendir
+opens it
+.Pq Dv O_DIRECTORY , No with or without Dv O_NONBLOCK No and Dv O_CLOEXEC ,
+and
+.Fn getdents64
+returns its entries,
+.Pa "."
+and
+.Pa ".."
+first and then the rest sorted by name, in the kernel's
+.Vt struct linux_dirent64
+layout, so
+.Fn readdir
+works.
+The sorted order keeps a directory's world bytes canonical.
+.Pp
 A call the model does not have on a path or descriptor there ends the
 check (exit 3): among others
 .Dv O_DIRECT ,
@@ -368,7 +391,17 @@ reads back and which change nothing else, and accepts
 .Dv SO_RCVBUF
 and
 .Dv SO_SNDBUF
-with no effect; any other option is refused.
+with no effect.
+The TCP keepalive timers
+.Dv TCP_KEEPIDLE ,
+.Dv TCP_KEEPINTVL ,
+.Dv TCP_KEEPCNT
+and
+.Dv TCP_USER_TIMEOUT
+are accepted and ignored the same way: the model has no keepalive
+probes, so a set succeeds and a get reads back Linux's documented
+default.
+Any other option is refused.
 .Fn getsockname
 and
 .Fn getpeername
@@ -1101,7 +1134,9 @@ property, by search, by simulation and by replay.
 The engine itself, against TLC.
 .El
 .Sh LIMITS
-Process front end: Linux x86-64; at most 8 nodes, 64 bytes per write,
+Process front end: Linux x86-64; at most 8 nodes, 64 bytes per write by
+default and up to 4096 with
+.Cm [target] max_write ,
 128 messages in flight, 16 connections per node, 64 client replies, 64
 bytes of reported state per node, and 255 for each budget.
 A target must be built

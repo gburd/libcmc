@@ -13,8 +13,9 @@ and the invariants.  It carries no behaviour: the protocol is the
 running program, not anything written here.
 
 ```
-cmc --model-file FILE [--binary PATH] [--bfs | --simulate [--seed N] [--walks K]]
-    [--depth D] [--max-states N] [--time S] [--crashes N] [--drops N] [--timeouts N]
+cmc --model-file FILE [--binary PATH] [--bfs | --simulate [--seed N] [--walks K]
+    [--uniform-walk]] [--depth D] [--max-states N] [--time S] [--crashes N]
+    [--drops N] [--timeouts N]
 ```
 
 [cmc(1)]({{ '/reference/man/cmc.1/' | relative_url }}) has the options,
@@ -69,6 +70,16 @@ crashes, so the loader refuses it and names the line.
   the two is required.
 - `nodes`: how many copies of the program run.  Node `i` gets `i` as its
   first argument and listens on 127.0.0.1 port 20000 + `i`.
+- `args = ...`: extra arguments, space separated, passed to every node
+  after the node id (so a target that takes flags needs no wrapper).
+- `args.N = ...`: node `N`'s own arguments, used instead of `args` for
+  that node (`N` from 0 to `nodes - 1`).  Absent, every node gets `args`.
+- `pass_id = on`: whether the node id is the node's first argument
+  (`argv[1]`).  The default, `on`, keeps the id there; `off` leaves it
+  out, which a program that rejects a stray positional argument needs.
+- `max_write = N`: the largest single write a node may make, from 1 to
+  4096; the default is 64.  A write longer than this ends the check
+  (exit 1).
 - `state`: `canon`, the default and the only choice.  (Reading a fixed
   ELF symbol as the state is not implemented.)
 
@@ -170,13 +181,20 @@ them.
   every call on a path under it and every call on a descriptor it
   opened there.  The calls it answers are `open`, `openat` and `creat`
   (with `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, any access mode,
-  and `O_RDONLY|O_DIRECTORY` for a directory); `read`, `pread64`,
+  and `O_DIRECTORY` for a directory, with or without `O_NONBLOCK` and
+  `O_CLOEXEC`, as `opendir` opens one); `read`, `pread64`,
   `write`, `pwrite64`, `lseek`, `ftruncate`, `fsync`, `fdatasync` and
-  `close`; `fstat`, `stat`, `lstat`, `newfstatat`, `statx`, `access`
-  and `faccessat`; `mkdir`; `unlink`; and `rename` or `renameat` within
-  one directory.  Anything else under the directory ends the check
-  (exit 3).  That includes `O_DIRECT`, `O_SYNC`, `mmap` of a modelled
-  file, links, xattrs, `rmdir`, `chdir`, listing a directory, and a rename
+  `close`; `getdents64` on a directory (so `opendir`/`readdir` work),
+  returning the directory's entries, `.` and `..` first and then the
+  rest sorted by name, in Linux's `struct linux_dirent64` layout;
+  `flock` (any lock a node takes on a file it reads changes nothing
+  another node sees, so it succeeds and is ignored; a lock contended
+  between two nodes is not modelled); `fcntl` `F_GETFD`, `F_SETFD`,
+  `F_GETFL` and `F_SETFL`; `fstat`, `stat`, `lstat`, `newfstatat`,
+  `statx`, `access` and `faccessat`; `mkdir`; `unlink`; and `rename` or
+  `renameat` within one directory.  Anything else under the directory
+  ends the check (exit 3).  That includes `O_DIRECT`, `O_SYNC`, `mmap`
+  of a modelled file, links, xattrs, `rmdir`, `chdir`, and a rename
   between directories.  A node with more than one thread that uses the
   files also ends the check.
 - `eio = N`: the budget of failures.  A write or `ftruncate` may fail
@@ -354,13 +372,14 @@ elected = "eventually some i in nodes : node[i].role == 2"
 ## Exit status
 
 0: no violation, and the search was complete.  1: a violation, or an
-engine rule was broken (a cap, a write longer than 64 bytes, a node
-silent in a call the checker does not model).  2: incomplete; a depth,
-state or time bound stopped the search, or `--simulate` found nothing.
-3: a usage, model-file or setup error.
+engine rule was broken (a cap, a write longer than `[target] max_write`
+(64 bytes by default, up to 4096), a node silent in a call the checker
+does not model).  2: incomplete; a depth, state or time bound stopped
+the search, or `--simulate` found nothing.  3: a usage, model-file or
+setup error.
 
 ## Not yet
 
-Named fields for the state, a C predicate for a property the language
-cannot express, replay files for a process run, duplication, and a
-connect that fails.  Each is an error today, not ignored.
+A C predicate for a property the invariant language cannot express,
+replay files for a process run, and duplication.  Each is an error
+today, not ignored.

@@ -5,6 +5,44 @@ change the API in `include/cmc.h`; this file says when it does.
 
 ## Unreleased
 
+Process mode (`cmc --model-file`) closes refusals davros hit, so its
+shipped binary runs under the checker (docs/plans/2.5-davros.md).
+
+- `flock` on any file a node holds (a read-only kernel file, a socket,
+  or a modelled `[files]` file) is recorded and ignored: a node is a
+  lone process, so a lock it takes on a file it reads changes nothing
+  another node sees in this one-program model.  A valid operation
+  (`LOCK_SH`, `LOCK_EX`, `LOCK_UN`, with or without `LOCK_NB`) succeeds,
+  an unknown one is `EINVAL`.  A lock contended between two nodes is
+  not modelled.  Was exit 3.
+- The TCP keepalive timers `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
+  `TCP_KEEPCNT` and `TCP_USER_TIMEOUT` are accepted and ignored like
+  `SO_KEEPALIVE`: the model has no keepalive probes, so `setsockopt`
+  succeeds and `getsockopt` reads back Linux's documented default.
+  Was exit 3.
+- A modelled `[files]` directory can be listed: `opendir` (an
+  `O_DIRECTORY` open, with or without `O_NONBLOCK` and `O_CLOEXEC`),
+  `fcntl` `F_GETFL`/`F_SETFL`, `getdents64` and `readdir`.  The entries
+  come back `.` and `..` first and then the rest sorted by name, in the
+  kernel's `struct linux_dirent64` layout, so the directory's world
+  bytes stay canonical.  Was exit 3.  This unblocks davros's disk KV
+  harness, which lists its store with `getdents64`.
+- Per-node argv: `[target] args.N = ...` gives node N its own arguments
+  instead of the shared `[target] args`, and `[target] pass_id = off`
+  leaves the node id out of `argv[1]`, which a program that rejects a
+  stray positional argument needs.  The default, `pass_id = on` with
+  `args` for every node, keeps the old behaviour.
+- The `--simulate` walk is biased by default: `EXPIRE` and `CRASH` are
+  weighted down until a walk's first message delivery, so a seed
+  reaches deeper paths before a node times out or crashes.
+  `--uniform-walk` restores the uniform choice; `--walk-bias` asks for
+  the default.  The weights never exclude an action, and simulation is
+  never a pass, so this changes no verdict, only which bug a seed finds.
+- docs/model-file.md no longer lists named fields or a failing connect
+  as unimplemented (both have shipped), and its write-limit text and
+  cmc(7) LIMITS now say the default is 64 bytes with `[target]
+  max_write` up to 4096.
+
 ## 2.4.0 (2026-11-26)
 
 Answers pg_chain's asks for the library engine (`CmcCore`), the engine

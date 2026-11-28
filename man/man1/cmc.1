@@ -13,6 +13,7 @@
 .Op Fl -bfs | Fl -simulate
 .Op Fl -seed Ar n
 .Op Fl -walks Ar k
+.Op Fl -uniform-walk
 .Op Fl -depth Ar d
 .Op Fl -max-states Ar n
 .Op Fl -time Ar seconds
@@ -166,6 +167,36 @@ Check this program instead of the file's
 for example a build with a planted bug.
 It must be a non-PIE executable
 .Pq built with Fl no-pie .
+.It Fl -uniform-walk
+For
+.Fl -simulate :
+pick each action uniformly at random.
+By default a walk is biased, making
+.Cm EXPIRE
+and
+.Cm CRASH
+unlikely until its first message delivery, so a seed reaches deeper
+paths before a node times out or crashes.
+Simulation is never a pass, so this changes no verdict, only which bug
+a seed finds.
+.It Fl -walk-bias
+The default: bias each
+.Fl -simulate
+walk away from
+.Cm EXPIRE
+and
+.Cm CRASH
+until its first delivery.
+Given explicitly, it undoes an earlier
+.Fl -uniform-walk .
+The model file keys
+.Cm args.N
+.Pq per-node arguments
+and
+.Cm pass_id = off
+.Pq leave the node id out of Ar argv Ns [1]
+shape how each node is launched; see
+.Lk https://gregburd.codeberg.page/libcmc/reference/model-file/ "the model file" .
 .It Fl -spec Ar file
 Model-check an abstract specification
 .Pq a Pa .cml No module
