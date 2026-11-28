@@ -35,6 +35,8 @@ lede: >-
   the false passes an audit of 1.3.0 found, and how 2.0.0 fixes each
   one.  A pass is evidence only for what the qualification table lists
   as modelled.
+- [davros under process mode (2.5)]({{ '/reference/plan-2.5/' | relative_url }}):
+  pipes, the TSan fiber API, directory listing, keepalive and more.
 - [The library engine for pg_chain (2.4)]({{ '/reference/plan-2.4/' | relative_url }}):
   time, crashable nodes, timer arguments, history, scale.
 - [For TLA+ users (2.3)]({{ '/reference/plan-2.3/' | relative_url }}): TLC's
