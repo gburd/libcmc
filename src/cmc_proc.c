@@ -3126,11 +3126,36 @@ sockopt_bit(int lvl, int opt)
 	return -1;
 }
 
+/* The documented Linux default of a TCP keepalive or user-timeout option
+ * (IPPROTO_TCP), in *dflt, and 1 if opt is one of them; 0 otherwise.
+ * These time the kernel's keepalive probes, which the model does not
+ * have, so setting one changes nothing another node sees and getting one
+ * reads back the default (davros's xtc_net_apply_tcp_opts sets them on an
+ * accepted socket but never reads them).  The defaults are Linux's: 7200
+ * s idle, 75 s between probes, 9 probes, and no user timeout. */
+static int
+tcp_timer_opt(int lvl, int opt, int *dflt)
+{
+	if (lvl != IPPROTO_TCP) return 0;
+	switch (opt)
+	{
+		case TCP_KEEPIDLE: *dflt = 7200; return 1;
+		case TCP_KEEPINTVL: *dflt = 75; return 1;
+		case TCP_KEEPCNT: *dflt = 9; return 1;
+		case TCP_USER_TIMEOUT: *dflt = 0; return 1;
+		default: return 0;
+	}
+}
+
 /* setsockopt and getsockopt on owned socket fd a[0].  The boolean
  * options SO_KEEPALIVE, SO_REUSEADDR, SO_REUSEPORT and TCP_NODELAY are
  * recorded and read back, and change nothing else: the model has no
- * keepalive timer, no Nagle delay and no port reuse.  SO_RCVBUF and
- * SO_SNDBUF may be set and change nothing (the model has no buffer
+ * keepalive timer, no Nagle delay and no port reuse.  The TCP keepalive
+ * timing options (TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT) and
+ * TCP_USER_TIMEOUT are accepted and ignored the same way, since the
+ * model has no keepalive probes or user timeout; a set succeeds and a
+ * get reads back Linux's documented default (tcp_timer_opt()).  SO_RCVBUF
+ * and SO_SNDBUF may be set and change nothing (the model has no buffer
  * sizes); reading them back would need Linux's doubled and clamped
  * value, so getsockopt of them is refused.  getsockopt(SO_ERROR) reads
  * and clears the error pending at this end: a refused dial's
@@ -3142,17 +3167,18 @@ static void
 sock_option(Node *nd, long nr, const __u64 *a)
 {
 	int fd = (int) a[0], lvl = (int) a[1], opt = (int) a[2];
-	int bit = sockopt_bit(lvl, opt);
+	int bit = sockopt_bit(lvl, opt), dflt;
+	int timer = tcp_timer_opt(lvl, opt, &dflt);
 	/* a dup shares the socket, and so its options */
 	if (nd->dupof[fd - 500]) fd = nd->dupof[fd - 500];
 	unsigned char *so = &nd->sockopt[fd - 500];
 	if (nr == SYS_setsockopt)
 	{
 		int v;
-		if (bit < 0) die(3, "node %d: setsockopt level %d option %d is not modelled", nd->id, lvl, opt);
+		if (bit < 0 && !timer) die(3, "node %d: setsockopt level %d option %d is not modelled", nd->id, lvl, opt);
 		if ((int) a[4] < (int) sizeof v) { g_resp->error = -EINVAL; return; }
 		if (cr_read(nd->pid, a[3], &v, sizeof v) != sizeof v) { g_resp->error = -EFAULT; return; }
-		*so = (unsigned char) (v ? *so | bit : *so & ~bit);
+		if (!timer) *so = (unsigned char) (v ? *so | bit : *so & ~bit);
 		g_resp->val = 0; return;
 	}
 	int v, len;
@@ -3163,6 +3189,7 @@ sock_option(Node *nd, long nr, const __u64 *a)
 		v = cn ? cn->err[nd->cend[cs]] : 0;
 		if (cn) cn->err[nd->cend[cs]] = 0;
 	}
+	else if (timer) v = dflt;
 	else if (bit > 0) v = (*so & bit) != 0;
 	else die(3, "node %d: getsockopt level %d option %d is not modelled", nd->id, lvl, opt);
 	if (cr_read(nd->pid, a[4], &len, sizeof len) != sizeof len) { g_resp->error = -EFAULT; return; }

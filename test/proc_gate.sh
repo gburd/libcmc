@@ -801,6 +801,27 @@ printf '[target]\nbinary = %s\nnodes = 1\nargs = modelled\n[files]\ndir = /data\
 	"$B/proc/flock" > "$FLK/modelled.model"
 expect_by 60 "flock: a modelled [files] file gets Linux's answers" 0 "No error has been found" --model-file "$FLK/modelled.model"
 
+# TCP keepalive timing options (davros eval ask 5): set succeeds and is
+# ignored, get reads back Linux's documented default.  The gate runs the
+# fixture natively first and requires cmc to reach the same ten bytes.
+$CC -O1 -no-pie -w -o "$B/proc/keepalive" "$T/keepalive.c" || { echo "proc_gate: keepalive.c does not build"; fail=1; }
+KA=$OUT/keepalive
+mkdir -p "$KA"
+(cd "$KA" && timeout 30 "$B/proc/keepalive" 3>"$KA/ka.state" > /dev/null 2>&1)
+# shellcheck disable=SC2046
+set -- $(od -An -tu1 "$KA/ka.state" | tr -s ' \n' ' ')
+if [ $# -lt 11 ]; then echo "FAIL keepalive: the native run left no record"; fail=1
+else
+	shift; dig="$*"
+	if [ "$dig" = "1 1 1 1 1 255 75 9 0 2" ]; then echo "ok   keepalive: Linux sets succeed and gets read the defaults"
+	else echo "FAIL keepalive: Linux gave '$dig', the fixture expects '1 1 1 1 1 255 75 9 0 2'"; fail=1; fi
+	inv="" k=0
+	for c in $dig; do inv="$inv and node[0][$k] == $c"; k=$((k + 1)); done
+	printf '[target]\nbinary = %s\nnodes = 1\n[invariants]\nlinux = "node[0][9] < 2 or (1 == 1%s)"\nreached = "eventually node[0][9] == 2"\n' \
+		"$B/proc/keepalive" "$inv" > "$KA/ka.model"
+	expect_by 60 "keepalive: cmc records and ignores the TCP timers" 0 "No error has been found" --model-file "$KA/ka.model"
+fi
+
 echo "-- the model file and the invariant language"
 # Every malformed model file is refused before a node starts, with the
 # line at fault; every invariant the language defines evaluates as its
