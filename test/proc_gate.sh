@@ -885,6 +885,20 @@ expect_by 60 "argv: pass_id other than on/off is refused" 3 "expected on or off"
 printf '[target]\nbinary = %s\nnodes = 1\nargs.2 = x\n[invariants]\nx = "1 == 1"\n' "$B/proc/argv" > "$AV/badidx.model"
 expect_by 60 "argv: args.N past the node count is refused" 3 "but there are only 1 nodes" --model-file "$AV/badidx.model"
 
+# the biased simulation walk (davros eval ask 9): a bug reachable only
+# after several deliveries in a row, with EXPIRE and CRASH enabled as
+# distractors.  BFS finds it (it is a real bug); the biased walk (the
+# default) finds it with seed 3 in 40 walks, while --uniform-walk misses
+# it with the same seed and walk count.  Simulation is never a pass.
+$CC -O1 -no-pie -w -o "$B/proc/walkbias" "$T/walkbias.c" || { echo "proc_gate: walkbias.c does not build"; fail=1; }
+WB=$OUT/walkbias
+mkdir -p "$WB"
+printf '[target]\nbinary = %s\nnodes = 2\n[environment]\ntimeouts = 1\ncrashes = 1\n[invariants]\nnotdeep = "node[0][1] != 1"\n' \
+	"$B/proc/walkbias" > "$WB/wb.model"
+expect_by 120 "walkbias: BFS reaches the deep bug" 1 "notdeep is violated" --model-file "$WB/wb.model"
+expect_by 60 "walkbias: the biased walk finds it (seed 3, 40 walks)" 1 "notdeep is violated" --model-file "$WB/wb.model" --simulate --seed 3 --walks 40
+expect_by 60 "walkbias: a uniform walk misses it (same seed and walks)" 2 "not exhaustive" --model-file "$WB/wb.model" --simulate --seed 3 --walks 40 --uniform-walk
+
 echo "-- the model file and the invariant language"
 # Every malformed model file is refused before a node starts, with the
 # line at fault; every invariant the language defines evaluates as its

@@ -14,6 +14,11 @@ typedef struct CmcProcOptions
 	const char *binary;			/* NULL: the model file's [target] binary */
 	int			simulate;		/* 0 breadth-first, 1 random walks */
 	uint64_t	seed, walks;
+	/* walk_bias (default 1, --uniform-walk clears it): a biased walk makes
+	 * EXPIRE and CRASH unlikely until the first DELIVER, so a seed reaches
+	 * deeper paths before a node times out or crashes.  Simulation is never
+	 * a pass, so this changes no verdict, only which bug a seed finds. */
+	int			walk_bias;
 	long		depth;			/* -1: the model file's, else unbounded */
 	size_t		max_states;		/* 0: no limit */
 	double		time_limit;		/* seconds; 0: no limit */

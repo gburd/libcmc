@@ -6642,6 +6642,38 @@ static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 static uint64_t rng;
 static uint64_t next_rand(void) { uint64_t z = (rng += 0x9e3779b97f4a7c15ULL); z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; return z ^ (z >> 31); }
 
+/* The weight of action kind a in a biased walk: EXPIRE and CRASH count
+ * for 1, every other action for WALK_BIAS_W, so while the bias is on the
+ * walk is WALK_BIAS_W times as likely to deliver a message, accept a
+ * connection or run a thread as to expire a deadline or crash a node.
+ * This samples deeper paths before a node times out or dies. */
+#define WALK_BIAS_W 8
+static int
+act_weight(int kind)
+{
+	return kind == A_EXPIRE || kind == A_CRASH ? 1 : WALK_BIAS_W;
+}
+
+/* Pick one of na actions at random.  Uniform when biased is 0; when 1,
+ * weighted by act_weight() so EXPIRE and CRASH are unlikely.  A weighted
+ * pick never excludes an action (every weight is positive), so the walk
+ * can still reach any path; it only reshapes which a seed finds first. */
+static int
+pick_action(const Act *a, int na, int biased)
+{
+	if (!biased) return (int) (next_rand() % (uint64_t) na);
+	uint64_t total = 0;
+	for (int i = 0; i < na; i++) total += (uint64_t) act_weight(a[i].kind);
+	uint64_t r = next_rand() % total;
+	for (int i = 0; i < na; i++)
+	{
+		uint64_t w = (uint64_t) act_weight(a[i].kind);
+		if (r < w) return i;
+		r -= w;
+	}
+	return na - 1;	/* GCOVR_EXCL_LINE: r < total, so a kind was chosen above */
+}
+
 /* The process front end: cmc --model-file FILE, from cmc_main(). */
 int
 cmc_proc_main(const CmcProcOptions *po)
@@ -6695,6 +6727,10 @@ cmc_proc_main(const CmcProcOptions *po)
 		for (w = 0; w < po->walks; w++)
 		{
 			Act a[MAXACT]; int na, len = 0, envlen = 0;
+			/* the bias is on until the first DELIVER of this walk (real
+			 * progress), then the walk is uniform; off entirely under
+			 * --uniform-walk */
+			int biased = po->walk_bias;
 			if (run_seq(NULL, 0, a, &na)) die(3, "a node would not start");	/* GCOVR_EXCL_LINE: a launch does not fail in a test */
 			if (po->refine_steps) cmc_refine_reset();
 			for (;;)
@@ -6708,7 +6744,8 @@ cmc_proc_main(const CmcProcOptions *po)
 						seq = realloc(seq, seqcap * sizeof *seq);
 						if (!seq) die(1, "out of memory");	/* GCOVR_EXCL_LINE: a sequence of a few hundred ints */
 					}
-					int pick = (int) (next_rand() % (uint64_t) na);
+					int pick = pick_action(a, na, biased);
+					if (a[pick].kind == A_DELIVER) biased = 0;
 					seq[len++] = pick;
 					apply(&a[pick]);
 					na = enum_actions(a);
@@ -6758,7 +6795,8 @@ cmc_proc_main(const CmcProcOptions *po)
 					seq = realloc(seq, seqcap * sizeof *seq);
 					if (!seq) die(1, "out of memory");	/* GCOVR_EXCL_LINE: a sequence of a few hundred ints */
 				}
-				int pick = (int) (next_rand() % (uint64_t) na);
+				int pick = pick_action(a, na, biased);
+				if (a[pick].kind == A_DELIVER) biased = 0;
 				seq[len++] = pick; envlen++;
 				apply(&a[pick]);
 				na = enum_actions(a);

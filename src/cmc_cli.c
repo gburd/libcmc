@@ -39,7 +39,7 @@ usage(void)
 {
 	fprintf(stderr,
 			"usage: cmc --model-file FILE [--binary PATH]\n"
-			"         [--bfs | --simulate [--seed N] [--walks K]] [--depth D]\n"
+			"         [--bfs | --simulate [--seed N] [--walks K] [--uniform-walk]] [--depth D]\n"
 			"         [--max-states N] [--time S] [--crashes N] [--drops N] [--timeouts N]\n"
 			"         [--trace-out FILE [--trace-format json]]\n"
 			"       cmc --spec FILE [--define TAG] [--coverage] [--trace-out FILE [--trace-format itf|json]]\n"
@@ -424,6 +424,7 @@ proc_main(int argc, char **argv)
 	po.seed = 1;
 	po.walks = 1000;
 	po.depth = -1;
+	po.walk_bias = 1;
 	po.crashes = po.drops = po.timeouts = -1;
 	for (int i = 1; i < argc; i++)
 	{
@@ -438,6 +439,10 @@ proc_main(int argc, char **argv)
 			po.simulate = 0;
 		else if (!strcmp(a, "--simulate"))
 			po.simulate = 1;
+		else if (!strcmp(a, "--walk-bias"))
+			po.walk_bias = 1;
+		else if (!strcmp(a, "--uniform-walk"))
+			po.walk_bias = 0;
 		else if (!strcmp(a, "--seed"))
 			po.seed = num_arg(a, ARG(), 0, UINT64_MAX);
 		else if (!strcmp(a, "--walks"))
