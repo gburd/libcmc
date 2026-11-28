@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -685,7 +686,16 @@ main(int argc, char **argv)
 		else code(readv(c, iov, 40));
 	}
 	else if (!strcmp(mode, "flocksock"))
-		code(syscall(SYS_flock, socket(AF_INET, SOCK_STREAM, 0), 1));
+	{
+		/* flock on a checker-owned socket fd: a valid operation succeeds
+		 * and is ignored, an unknown operation is EINVAL (davros ask 4) */
+		int			fs = socket(AF_INET, SOCK_STREAM, 0);
+
+		code(syscall(SYS_flock, fs, LOCK_SH));
+		code(syscall(SYS_flock, fs, LOCK_EX | LOCK_NB));
+		code(syscall(SYS_flock, fs, LOCK_UN));
+		code(syscall(SYS_flock, fs, LOCK_SH | LOCK_UN));
+	}
 	else if (!strcmp(mode, "byhandle"))
 		code(syscall(SYS_open_by_handle_at, AT_FDCWD, BAD, O_RDWR));
 	else if (!strcmp(mode, "openhow"))

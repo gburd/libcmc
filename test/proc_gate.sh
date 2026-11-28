@@ -755,7 +755,7 @@ for m in open_wronly openat_rdwr openat_creat openat_trunc openat_append openat_
 	filesm "$m" "$m" "$FD/none" "" 'any = "node[0][0] <= 1"'
 	expect_by 60 "files: $m is refused" 3 "read-only to a node" --model-file "$OUT/fs-$m.model"
 done
-for m in fchmod fchown futimens fsetxattr fremovexattr ftruncate fallocate flock io_uring_setup; do
+for m in fchmod fchown futimens fsetxattr fremovexattr ftruncate fallocate io_uring_setup; do
 	if xattr_skip "$m"; then echo "skip files: $m (the sandbox answers it before the checker)"; continue; fi
 	filesm "$m" "$m" "$FD/config" "" 'any = "node[0][0] <= 1"'
 	expect_by 60 "files: $m is refused" 3 "read-only to a node\|not modelled" --model-file "$OUT/fs-$m.model"
@@ -774,6 +774,32 @@ for c in $codes; do inv="$inv and node[0][$k] == $c"; k=$((k + 1)); done
 filesm sockerr sockerr "" "" "linux = \"node[0][0] == 0 or (node[0][0] == 1$inv)\"
 reached = \"eventually node[0][0] == 1\""
 expect_by 60 "files: an owned socket gets Linux's errnos" 0 "No error has been found" --model-file "$OUT/fs-sockerr.model"
+
+# flock on a file a node holds (davros eval ask 4): a valid operation
+# succeeds and is ignored, an unknown one is EINVAL.  On a read-only
+# kernel file (the binary) the gate runs it natively first and requires
+# cmc to reach the same six bytes; on a modelled [files] file the digits
+# are the same (four successes then EINVAL = 32).
+$CC -O1 -no-pie -w -o "$B/proc/flock" "$T/flock.c" || { echo "proc_gate: flock.c does not build"; fail=1; }
+FLK=$OUT/flock
+mkdir -p "$FLK"
+(cd "$FLK" && timeout 30 "$B/proc/flock" kernel 3>"$FLK/kernel.state" > /dev/null 2>&1)
+# shellcheck disable=SC2046
+set -- $(od -An -tu1 "$FLK/kernel.state" | tr -s ' \n' ' ')
+if [ $# -lt 7 ]; then echo "FAIL flock kernel: the native run left no record"; fail=1
+else
+	shift 2; dig="$*"
+	if [ "$dig" = "6 1 1 1 1 1 32" ]; then echo "ok   flock kernel: Linux gives four successes then EINVAL"
+	else echo "FAIL flock kernel: Linux gave '$dig', the fixture expects '6 1 1 1 1 1 32'"; fail=1; fi
+	inv="" k=0
+	for c in 1 1 1 1 1 32; do inv="$inv and node[0][$k] == $c"; k=$((k + 1)); done
+	printf '[target]\nbinary = %s\nnodes = 1\nargs = kernel\n[invariants]\nlinux = "node[0][0] < 1 or (node[0][0] == 1%s)"\nreached = "eventually node[0][0] == 1"\n' \
+		"$B/proc/flock" "$inv" > "$FLK/kernel.model"
+	expect_by 60 "flock: a read-only kernel file gets Linux's answers" 0 "No error has been found" --model-file "$FLK/kernel.model"
+fi
+printf '[target]\nbinary = %s\nnodes = 1\nargs = modelled\n[files]\ndir = /data\n[invariants]\nlinux = "node[0][0] < 1 or (node[0][0] == 1 and node[0][1] == 1 and node[0][2] == 1 and node[0][3] == 1 and node[0][4] == 1 and node[0][5] == 32)"\nreached = "eventually node[0][0] == 1"\n' \
+	"$B/proc/flock" > "$FLK/modelled.model"
+expect_by 60 "flock: a modelled [files] file gets Linux's answers" 0 "No error has been found" --model-file "$FLK/modelled.model"
 
 echo "-- the model file and the invariant language"
 # Every malformed model file is refused before a node starts, with the
@@ -907,7 +933,7 @@ echo "-- the corners of the calls the checker answers itself"
 SC=$OUT/syscorner
 mkdir -p "$SC"
 for m in badbuf eventfd epoll poll clock futex nbepoll wrongfd notconn pollclosed robuf selfdial fileops \
-	sleeperr pollmore kernelsock; do
+	sleeperr pollmore kernelsock flocksock; do
 	(cd "$SC" && timeout 30 "$B/proc/syscorner" 0 "$m" 3>"$SC/$m.state" > /dev/null 2>&1)
 	# shellcheck disable=SC2046
 	set -- $(od -An -tu1 "$SC/$m.state" | tr -s ' \n' ' ')
@@ -965,7 +991,6 @@ scm efdreadv 3 "a vector read of an eventfd is not modelled"
 scm sendname 3 "sendmsg with a destination address or ancillary data is not modelled"
 scm recvflags 3 "recvmsg flags 0x2 or ancillary data are not modelled"
 scm manyriov 3 "reads into 40 iovec entries"
-scm flocksock 3 "system call 73 on checker-owned fd 500 is not modelled"
 scm byhandle 3 "opens a file by handle for writing"
 scm openhow 3 "openat2 passes an open_how the checker cannot read"
 scm manyfds 1 "opens more than 256 checker-owned fds"

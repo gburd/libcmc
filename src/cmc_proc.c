@@ -1782,20 +1782,45 @@ open_readonly(uint64_t flags)
  *   the calls that change the namespace or metadata: refused, naming
  *     the path when there is one; open_by_handle_at like an open; and
  *     io_uring_setup, whose operations bypass seccomp.
- *   lseek, fsync, fdatasync, ftruncate, fallocate, flock and
+ *   lseek, fsync, fdatasync, ftruncate, fallocate and
  *     sync_file_range on a checker-owned fd: Linux's answer for a
  *     socket, measured on Linux 7.3 for each (lseek ESPIPE; fsync,
  *     fdatasync and ftruncate EINVAL; sync_file_range ESPIPE), or a
  *     refusal where the answer depends on more than the fd being a
- *     socket (fallocate, flock).  fsync and fdatasync of fd 193
+ *     socket (fallocate).  fsync and fdatasync of fd 193
  *     succeed: the record is durable when written.  On a kernel fd
  *     lseek, fsync, fdatasync and sync_file_range go to the kernel
  *     (kernel_fd_call() refuses them first in a node with more than one
  *     thread).  ftruncate and fallocate are refused there, since the
- *     only file a node can have open for writing is one it inherited;
- *     so is flock, which works on a read-only fd and leaves a lock other
- *     nodes see, kernel state the world does not hold.
+ *     only file a node can have open for writing is one it inherited.
+ *   flock on any fd (flock_do()): a valid operation succeeds and is
+ *     ignored, since a node is a lone process and a lock it takes on a
+ *     file it reads changes nothing another node sees in a one-program
+ *     model (a lock contended between two nodes is not modelled).
  * Returns 1 if nr is one of these (g_resp holds the answer), else 0. */
+/* flock(fd, op): op is LOCK_SH, LOCK_EX or LOCK_UN, with or without
+ * LOCK_NB, on any fd the node holds (a checker-owned file, a socket, or a
+ * read-only kernel file such as the binary davros maps).  A node is a
+ * lone process, so a lock it takes changes nothing another node sees in
+ * this one-program model; the call is recorded by returning Linux's
+ * success (0) and otherwise ignored.  Any other operation is Linux's
+ * EINVAL.  A lock contended between two nodes is not modelled, and is
+ * not detectable here: a node's modelled files are private to it and a
+ * kernel file is read-only, so no two nodes share one lockable file. */
+#define FLK_SH 1
+#define FLK_EX 2
+#define FLK_NB 4
+#define FLK_UN 8
+static void
+flock_do(const Node *nd, int op, int fd)
+{
+	int kind = op & ~FLK_NB;
+
+	if (kind == FLK_SH || kind == FLK_EX || kind == FLK_UN) { g_resp->val = 0; return; }
+	g_resp->error = -EINVAL;
+	(void) nd; (void) fd;
+}
+
 static int
 fs_call(const Node *nd, long nr, const __u64 *a)
 {
@@ -1855,6 +1880,7 @@ fs_call(const Node *nd, long nr, const __u64 *a)
 		case SYS_lseek: case SYS_fsync: case SYS_fdatasync: case SYS_ftruncate:
 		case SYS_fallocate: case SYS_flock: case SYS_sync_file_range:
 			if (fd == DURABLE_FD && (nr == SYS_fsync || nr == SYS_fdatasync)) { g_resp->val = 0; return 1; }
+			if (nr == SYS_flock) { flock_do(nd, (int) a[1], fd); return 1; }
 			if (fd >= 500 && fd < nd->next_fd)
 			{
 				if (nr == SYS_lseek) { g_resp->error = (int) a[2] > 4 ? -EINVAL : -ESPIPE; return 1; }
@@ -1864,8 +1890,6 @@ fs_call(const Node *nd, long nr, const __u64 *a)
 			}
 			if (nr == SYS_ftruncate || nr == SYS_fallocate)
 				die(3, "node %d: system call %ld on fd %d changes a file; the file system is read-only to a node", nd->id, nr, fd);
-			if (nr == SYS_flock)
-				die(3, "node %d: flock on fd %d is not modelled (a lock is kernel state other nodes see)", nd->id, fd);
 			g_resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
 			return 1;
 		default:
@@ -2255,6 +2279,8 @@ mfs_fd_call(Node *nd, long nr, const __u64 *a)
 			else if ((int) a[1] == F_SETFD) { *fd_flags(nd, fd) = (a[2] & FD_CLOEXEC) ? FD_CX : 0; r = 0; }
 			else die(3, "node %d: fcntl %d on modelled file fd %d is not modelled", nd->id, (int) a[1], fd);
 			break;
+		case SYS_flock:
+			flock_do(nd, (int) a[1], fd); return 1;
 		case SYS_mmap:
 			die(3, "node %d: maps modelled file fd %d into memory, which is not modelled (its writes would bypass the checker)", nd->id, fd);
 			return 1;

@@ -157,7 +157,6 @@ change(const char *m, const char *p)
 	if (!strcmp(m, "fremovexattr")) return syscall(SYS_fremovexattr, r, "user.x");
 	if (!strcmp(m, "ftruncate")) return syscall(SYS_ftruncate, r, 0);
 	if (!strcmp(m, "fallocate")) return syscall(SYS_fallocate, r, 0, 0, 1);
-	if (!strcmp(m, "flock")) return syscall(SYS_flock, r, LOCK_SH | LOCK_NB);
 	return -2;
 }
 
