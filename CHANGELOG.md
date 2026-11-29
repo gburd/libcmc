@@ -5,6 +5,24 @@ change the API in `include/cmc.h`; this file says when it does.
 
 ## Unreleased
 
+## 2.5.0 (2026-11-29)
+
+Lets the process engine run a libxtc application like davros, which the
+2.3 and 2.4 evaluations could run only with its system calls stubbed
+(docs/plans/2.5-davros.md).  Pipes are modelled (a checker-owned byte
+buffer a thread of a multi-threaded node may use, with read, write,
+poll, epoll and the half-closed revents Linux reports), so libxtc's
+loop wakeup and signal self-pipe run; the race runtime defines the TSan
+fiber API, so a libxtc build links it and a multi-threaded run can
+pass; a non-blocking connect works from a thread; a directory under
+[files] can be listed with getdents64; flock and the TCP keepalive
+options are recorded and ignored; each node can take its own argv; and
+the simulation walk is biased away from an early crash or timeout so a
+deep path is sampled.  Three reviews found and fixed the half-closed
+pipe revents and lesser issues.  The process-mode engine is otherwise
+unchanged, so every existing count and the TLC calibration hold.  Fork
+from a snapshot, the scale item, waits.
+
 Process mode (`cmc --model-file`) closes refusals davros hit, so its
 shipped binary runs under the checker (docs/plans/2.5-davros.md).
 
