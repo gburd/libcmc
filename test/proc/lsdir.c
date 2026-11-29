@@ -99,6 +99,12 @@ main(int argc, char **argv)
 		if (d)
 		{
 			struct dirent *e;
+			int dfd = dirfd(d);
+			/* the status flags of a directory fd: O_DIRECTORY reads back,
+			 * and a benign F_SETFL is accepted */
+			if (fcntl(dfd, F_GETFL) & O_DIRECTORY)
+				v[0] = 2;
+			(void) fcntl(dfd, F_SETFL, O_RDONLY);
 
 			while ((e = readdir(d)))
 			{
