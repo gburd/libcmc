@@ -242,6 +242,10 @@ fi
 expect "zab: no committed txn is lost"       0 "No error has been found" $(runx "$HERE/examples/zab/zab.model" zab)
 expect "zab: early-ack loses a commit on crash" 1 "no_lost_commit is violated" $(runx "$HERE/examples/zab/zab.model" zab-bug)
 expect "zab: --simulate finds it"           1 "no_lost_commit is violated" $(runx "$HERE/examples/zab/zab.model" zab-bug) --simulate --seed 1 --walks 2000
+# the biased simulation walk (default) with a crash in the budget, and a
+# uniform walk (--uniform-walk), both reaching the violation
+expect "zab: biased --simulate with a crash finds it" 1 "no_lost_commit is violated" $(runx "$HERE/examples/zab/zab.model" zab-bug) --simulate --seed 1 --walks 2000 --crashes 1
+expect "zab: --uniform-walk finds it"      1 "no_lost_commit is violated" $(runx "$HERE/examples/zab/zab.model" zab-bug) --simulate --seed 1 --walks 2000 --uniform-walk
 expect "idle: time passing is not merged"  1 "never_late is violated" $(run idle idle)
 expect "fifo: a connection is in order"    0 "No error has been found" $(run fifo fifo)
 # two connections between one pair of nodes (soundness plan 3.7): each
@@ -763,6 +767,10 @@ expect "fiber: a buffer handed across a synchronising switch is no race" 0 "No e
 expect "fiber: a synchronising switch carries the edge to a real thread" 0 "No error has been found" --model-file "$OUT/fb-handoff-tsan.model"
 expect "fiber: a no_sync switch leaves a real handoff a data race"       1 "data race on node 0" --model-file "$OUT/fb-nosync-tsan.model"
 expect "fiber: a fiber racing a real thread is a data race"             1 "data race on node 0" --model-file "$OUT/fb-race-tsan.model"
+# more fibers than the pool holds (64): the 65th is refused, not truncated
+printf '[target]\nbinary = %s\nnodes = 1\nargs = overflow\n[fields]\nphase = 0\n[invariants]\nok = "node[0].phase >= 0"\n' \
+	"$B/proc/fiber-tsan" > "$OUT/fb-overflow-tsan.model"
+expect "fiber: more than 64 fibers is refused" 3 "ran out of fiber slots" --model-file "$OUT/fb-overflow-tsan.model"
 # two nodes running the racy program: the first report wins
 sed 's/^nodes = 1$/nodes = 2/' "$OUT/mr-unlocked-tsan.model" > "$OUT/mr-unlocked2-tsan.model"
 expect "memrace: two racing nodes, one report"                1 "data race on node" --model-file "$OUT/mr-unlocked2-tsan.model"
@@ -948,6 +956,11 @@ printf '[target]\nbinary = %s\nnodes = 1\npass_id = yes\n[invariants]\nx = "1 ==
 expect_by 60 "argv: pass_id other than on/off is refused" 3 "expected on or off" --model-file "$AV/badpass.model"
 printf '[target]\nbinary = %s\nnodes = 1\nargs.2 = x\n[invariants]\nx = "1 == 1"\n' "$B/proc/argv" > "$AV/badidx.model"
 expect_by 60 "argv: args.N past the node count is refused" 3 "but there are only 1 nodes" --model-file "$AV/badidx.model"
+# pass_id = on (the default, stated) is accepted; a non-numeric args.N is refused
+printf '[target]\nbinary = %s\nnodes = 1\npass_id = on\nargs = foo\n[invariants]\nx = "eventually node[0][0] == 48"\n' "$B/proc/argv" > "$AV/onid.model"
+expect_by 60 "argv: pass_id = on keeps the node id" 0 "No error has been found" --model-file "$AV/onid.model"
+printf '[target]\nbinary = %s\nnodes = 1\nargs.x = y\n[invariants]\nx = "1 == 1"\n' "$B/proc/argv" > "$AV/badn.model"
+expect_by 60 "argv: a non-numeric args.N is refused" 3 "expected args.N" --model-file "$AV/badn.model"
 
 # the biased simulation walk (davros eval ask 9): a bug reachable only
 # after several deliveries in a row, with EXPIRE and CRASH enabled as

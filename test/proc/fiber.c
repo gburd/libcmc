@@ -83,6 +83,15 @@ main(int argc, char **argv)
 		mode = argv[2];
 	emit(0, 0);
 
+	if (strcmp(mode, "overflow") == 0)
+	{
+		/* more fibers than the runtime's pool: the 65th is refused */
+		for (int i = 0; i < 65; i++)
+			(void) __tsan_create_fiber(0);
+		emit(2, 2);
+		return 0;
+	}
+
 	if (strcmp(mode, "race") == 0)
 	{
 		fa = __tsan_create_fiber(0);

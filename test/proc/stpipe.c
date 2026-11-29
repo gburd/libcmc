@@ -20,6 +20,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 #define CAP 16
@@ -43,14 +44,38 @@ main(void)
 		return 1;
 	fcntl(p[0], F_SETFL, O_NONBLOCK);
 	fcntl(p[1], F_SETFL, O_NONBLOCK);
+	fcntl(p[1], F_SETFD, FD_CLOEXEC);
+	/* the flags read back: O_NONBLOCK set, FD_CLOEXEC set */
+	st[1] = (unsigned char) (((fcntl(p[1], F_GETFL) & O_NONBLOCK) ? 1 : 0)
+						   | ((fcntl(p[1], F_GETFD) & FD_CLOEXEC) ? 2 : 0));
 	emit();
+	st[1] = 0;
 	/* fill the buffer, then one more write finds it full: EAGAIN */
 	(void) !write(p[1], buf, CAP);
+	{
+		/* a full write end polls not-writable; a read end with the bytes
+		 * polls readable */
+		struct pollfd po = {p[1], POLLOUT, 0};
+		struct pollfd pi = {p[0], POLLIN, 0};
+		poll(&po, 1, 0);
+		poll(&pi, 1, 0);
+		if (!(po.revents & POLLOUT) && (pi.revents & POLLIN))
+			st[1] |= 1;			/* full: write end not writable, read end readable */
+		emit();
+		st[1] = 0;
+	}
 	if (write(p[1], buf, 1) < 0 && errno == EAGAIN)
 	{
 		/* drain it so the rest of the fixture starts from empty */
 		while (read(p[0], buf, CAP) > 0)
 			;
+		/* now the write end has room: it polls writable again */
+		struct pollfd po = {p[1], POLLOUT, 0};
+		poll(&po, 1, 0);
+		if (po.revents & POLLOUT)
+			st[1] |= 2;
+		emit();
+		st[1] = 0;
 	}
 	(void) !write(p[1], "\1\2\3", 3);
 #ifdef BUG
