@@ -273,7 +273,10 @@ main(int argc, char **argv)
 		pthread_t	t;
 
 		wmode = mode + 7;
-		(void) !pipe(pipefd);
+		/* a real kernel fd (not a modelled pipe): /dev/null, opened
+		 * read-write, so a call on it from a worker thread is a kernel-fd
+		 * call the checker refuses in a multi-threaded node */
+		pipefd[0] = pipefd[1] = open("/dev/null", O_RDWR);
 		pthread_create(&t, NULL, worker, NULL);
 		pthread_join(t, NULL);
 	}

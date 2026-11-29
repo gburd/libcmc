@@ -1,20 +1,26 @@
 /*
- * test/proc/kernelfd.c: calls on kernel fds (pipes) that the checker
- * does not model.  Each mode is a reviewer's probe of the thread
- * scheduler (soundness plan 3.8).
+ * test/proc/kernelfd.c: pipe operations from the threads of a node, each
+ * mode a reviewer's probe of the thread scheduler (soundness plan 3.8).
+ * A checker-owned pipe is modelled (davros eval item 1), so a thread of a
+ * multi-threaded node may use one; the modes that once refused a kernel
+ * pipe now search it.
  *
- *   alone    one thread reads an empty pipe and blocks in the kernel.
- *            The checker sees no call from it, so it must end with the
+ *   alone    one thread spins in a busy loop, making no checked syscall.
+ *            The checker sees nothing from it, so it must end with the
  *            lull error, not wait forever.
- *   block    a worker blocks reading a pipe that the main thread then
- *            writes (a self-pipe).  A thread of a multi-threaded node
- *            uses a kernel fd, which is refused.
+ *   pipealone a single thread reads an empty pipe whose write end is
+ *            open.  Nothing can ever write it (no other thread), so a
+ *            blocking read would deadlock: the checker refuses it (exit
+ *            3) rather than wait forever.
+ *   block    a worker blocks reading a self-pipe that the main thread
+ *            writes.  Modelled: the search runs the writer, the read
+ *            completes, and every schedule holds.
  *   order    two workers each write their letter to one pipe; the main
- *            thread joins both and reads the first letter.  The pipe's
- *            contents, not memory, tell the two orders apart, and the
- *            world does not hold them; refused.
+ *            thread joins both and reads the first letter.  The two
+ *            orders leave different bytes in the pipe, which the world
+ *            now holds, so both are searched.
  *   mixed    a worker writes a pipe, then an eventfd; another reads
- *            both, non-blocking.  Refused for its pipe.
+ *            both, non-blocking.  Both channels are modelled.
  *   stdio    a worker prints to stdout and stderr and emits 1: allowed,
  *            since nothing reads them back.
  *
@@ -105,6 +111,16 @@ main(int argc, char **argv)
 	(void) !pipe(p);
 	emit(0);
 	if (!strcmp(mode, "alone"))
+	{
+		/* spin without ever making a checked syscall: the checker sees no
+		 * notification, so it must end with the lull error, not wait */
+		volatile int x = 0;
+
+		for (;;)
+			x++;
+		return x;
+	}
+	if (!strcmp(mode, "pipealone"))
 	{
 		reader(NULL);
 		return 0;

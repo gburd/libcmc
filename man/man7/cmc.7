@@ -61,9 +61,11 @@ The checker answers every
 .Fn epoll_wait
 .Pf ( Fn epoll_create1 ,
 .Fn epoll_ctl ) ,
-.Fn fcntl
-and
+.Fn fcntl ,
 .Fn eventfd
+and
+.Fn pipe
+.Pf ( Fn pipe2 )
 on a connection itself: no real socket forms.
 An
 .Dv O_NONBLOCK
@@ -186,8 +188,8 @@ In a node with more than one thread, each thread's step ends at a
 and these are the only choice points:
 a
 .Fn futex
-call; a call that makes, uses or closes a socket, eventfd or epoll
-instance the checker owns; a write to the state hook (fd 3 or fd 193)
+call; a call that makes, uses or closes a socket, eventfd, epoll
+instance or pipe the checker owns; a write to the state hook (fd 3 or fd 193)
 or a read of fd 193; a lock acquisition (see below); an atomic
 operation in a node built with the race runtime; a
 .Fn sched_yield ;
@@ -212,8 +214,12 @@ are answered at once and the thread runs on.
 A node with one thread behaves as if threads did not exist.
 .Pp
 In a node with more than one thread, a call on a kernel descriptor (a
-pipe or a file the threads may share) is refused (exit 3) before it
-runs, since its contents and offset are not part of the world.
+file the threads may share, or standard input) is refused (exit 3)
+before it runs, since its contents and offset are not part of the
+world.
+A checker-owned pipe is an exception: its bytes are world state, so a
+thread of a multi-threaded node may use one (see
+.Sx Pipes ) .
 That includes
 .Fn sendmsg
 on a kernel socket.
@@ -375,9 +381,15 @@ a read, a write or
 .Fn connect
 reports
 .Er ECONNREFUSED .
-A blocking call on such a socket, and a non-blocking
+A blocking call on a socket whose non-blocking connect has not
+completed is refused.
+A non-blocking
 .Fn connect
-in a node with more than one thread, are refused.
+works from a thread of a multi-threaded node as from a single-threaded
+one: the thread parks, and the search completes the handshake or runs
+the thread on as still connecting, with
+.Fn getsockopt Dv SO_ERROR
+and POLLOUT reporting the outcome as Linux does.
 .Fn setsockopt
 records
 .Dv SO_KEEPALIVE ,
@@ -1076,6 +1088,49 @@ An unordered multiset that may duplicate, for transports without order.
 It allows more behaviour than FIFO, so a counterexample found in bag
 mode may be spurious for a protocol that relies on FIFO order.
 .El
+.Ss Pipes
+.Fn pipe
+and
+.Fn pipe2
+make a checker-owned pipe: two owned descriptors, the read end and the
+write end, with a byte buffer that lives in the world.
+A thread of a multi-threaded node may use one, as it may an eventfd; a
+kernel pipe it may not, since a kernel pipe's bytes are not world
+state.
+The checker answers
+.Fn read ,
+.Fn write ,
+.Fn close ,
+.Fn poll
+and epoll readiness, and
+.Fn fcntl
+for
+.Dv O_NONBLOCK
+and
+.Dv FD_CLOEXEC .
+A non-blocking read of an empty pipe returns
+.Dv EAGAIN ;
+a read after the write end closes returns end of file; a write to a
+pipe whose read end is closed returns
+.Dv EPIPE
+and raises
+.Dv SIGPIPE ;
+and a full buffer blocks a blocking write or returns
+.Dv EAGAIN
+to a non-blocking one.
+Two threads racing a read against a write on one pipe reach distinct
+states where the bytes differ, so the orders are searched.
+The modelled capacity is 16 bytes;
+Linux uses 64 KiB within one pipe, so a program that fills more than 16
+bytes before a reader drains it sees the buffer full sooner than on
+Linux, which is sound (it explores the full-buffer path, not fewer).
+A vector read or write of a pipe
+.Pf ( Fn readv , Fn writev ) ,
+and a
+.Fn dup
+of a pipe end, are refused rather than approximated.
+A pipe is within one node's process; a pipe between two nodes is not a
+thing.
 .Ss Search
 Breadth-first search, the default, has the semantics of TLC run with
 one worker: a shortest counterexample, a depth that counts the initial
@@ -1162,7 +1217,8 @@ The engine itself, against TLC.
 Process front end: Linux x86-64; at most 8 nodes, 64 bytes per write by
 default and up to 4096 with
 .Cm [target] max_write ,
-128 messages in flight, 16 connections per node, 64 client replies, 64
+128 messages in flight, 16 connections per node, 4 pipes per node, 16
+bytes per pipe, 64 client replies, 64
 bytes of reported state per node, and 255 for each budget.
 A target must be built
 .Fl no-pie ,
