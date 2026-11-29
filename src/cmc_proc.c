@@ -1122,22 +1122,25 @@ local_ready(Node *nd, int fd, short events)
 	unsigned out_ev = writable(nd, fd);
 	short in_ev = (events & POLLIN) && head_pinned(nd, fd) ? POLLIN : 0;
 	{
-		/* a pipe end: the read end is readable with bytes queued and gets
-		 * POLLHUP once the write end is closed (Linux reports POLLIN with it
-		 * so a reader drains the last bytes); the write end is writable with
-		 * room (writable()) and gets POLLERR once the read end is closed. */
+		/* a pipe end: the read end is readable with bytes queued, and
+		 * once the write end is closed it is POLLIN while bytes remain (so
+		 * a reader drains the last of them) and POLLHUP; a drained closed
+		 * pipe is POLLHUP alone, as Linux reports it.  The write end is
+		 * writable with room (writable()), and once the read end is closed
+		 * it is POLLOUT|POLLERR as Linux reports it, so a writer sees the
+		 * error on its next write (EPIPE). */
 		int pe; Pipe *p = pipe_for(nd, fd, &pe);
 		if (p && pe == 0)
 		{
 			short r = 0;
-			if ((events & POLLIN) && (p->len > 0 || p->wclosed)) r |= POLLIN;
+			if ((events & POLLIN) && p->len > 0) r |= POLLIN;
 			if (p->wclosed) r |= POLLHUP;
 			return r;
 		}
 		if (p && pe == 1)
 		{
-			short r = (short) ((events & POLLOUT) ? out_ev : 0);
-			if (p->rclosed) r |= POLLERR;
+			short r = (short) ((events & POLLOUT) && p->len < PIPECAP ? POLLOUT : 0);
+			if (p->rclosed) r |= (short) (POLLERR | ((events & POLLOUT) ? POLLOUT : 0));
 			return r;
 		}
 	}
@@ -3675,6 +3678,10 @@ serve(Node *nd, Thread *th)
 						}
 						break;
 					case RACE_FULL:
+						/* table 4 is the fiber pool (MAXFIBER in cmc_race.c, 64);
+						 * the rest are per-thread, capped at MAXTHREAD */
+						if ((int) a[2] == 4)
+							die(3, "node %d: the race runtime ran out of fiber slots; a node may create at most 64 fibers over its life", nd->id);
 						die(3, "node %d: the race runtime ran out of room (table %d); a node may have at most %d threads", nd->id, (int) a[2], MAXTHREAD);
 					default: break;
 				}

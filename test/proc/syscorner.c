@@ -196,6 +196,45 @@ pipes(void)
 	code(close(p[0]));
 }
 
+/* pipe half-closed revents, recorded raw (not masked) so the native run
+ * pins the exact bits: a drained write-end-closed read end is POLLHUP
+ * alone, and a write end whose read end is closed is POLLOUT|POLLERR. */
+static void pipehalf(void);
+static void
+pipehalf(void)
+{
+	int p[2];
+	unsigned char c;
+
+	signal(SIGPIPE, SIG_IGN);
+	code(pipe2(p, O_NONBLOCK | O_CLOEXEC));
+	/* one byte in, close the write end: the read end polls POLLIN|POLLHUP
+	 * while the byte is there, then POLLHUP alone once drained */
+	code(write(p[1], "\7", 1) == 1 ? 0 : -1);
+	code(close(p[1]));
+	{
+		struct pollfd pf = {p[0], POLLIN, 0};
+		poll(&pf, 1, 0);
+		rec[nrec++] = (unsigned char) pf.revents;
+	}
+	code(read(p[0], &c, 1) == 1 && c == 7 ? 0 : -1);
+	{
+		struct pollfd pf = {p[0], POLLIN, 0};
+		poll(&pf, 1, 0);
+		rec[nrec++] = (unsigned char) pf.revents;	/* drained: POLLHUP only */
+	}
+	code(close(p[0]));
+	/* a fresh pipe, close the read end: the write end polls POLLOUT|POLLERR */
+	code(pipe2(p, O_NONBLOCK | O_CLOEXEC));
+	code(close(p[0]));
+	{
+		struct pollfd pf = {p[1], POLLOUT, 0};
+		poll(&pf, 1, 0);
+		rec[nrec++] = (unsigned char) pf.revents;
+	}
+	code(close(p[1]));
+}
+
 /* pipe EPIPE: a fresh pipe whose read end is closed; a write to the write
  * end is EPIPE (SIGPIPE ignored) */
 static void
@@ -438,6 +477,7 @@ main(int argc, char **argv)
 	if (!strcmp(mode, "badbuf")) badbuf();
 	else if (!strcmp(mode, "pipe")) pipes();
 	else if (!strcmp(mode, "pipeepipe")) pipeepipe();
+	else if (!strcmp(mode, "pipehalf")) pipehalf();
 	else if (!strcmp(mode, "eventfd")) eventfds();
 	else if (!strcmp(mode, "epoll")) epolls();
 	else if (!strcmp(mode, "poll")) polls();
